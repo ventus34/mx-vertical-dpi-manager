@@ -52,3 +52,9 @@ Desktop.ini
 # Logs and runtime dumps
 *.log
 /tmp/mxdpi.*
+
+# Rust build artifacts & local macOS app build output
+/target/
+*.rs.bk
+*.lock.tmp
+
