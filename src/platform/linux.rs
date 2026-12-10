@@ -174,3 +174,33 @@ pub fn uninstall_autostart(include_legacy: bool) -> Result<Vec<String>, Platform
 
     Ok(removed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_units_and_legacy_detection() {
+        let exe = Path::new("/usr/local/bin/mxdpi");
+        let unit = render_systemd_unit(exe);
+        assert!(unit.contains("ExecStart=\"/usr/local/bin/mxdpi\" daemon"));
+        assert!(!is_legacy_python_systemd(&unit));
+
+        let desktop = render_desktop_entry(exe);
+        assert!(desktop.contains("Exec=\"/usr/local/bin/mxdpi\" tray"));
+
+        assert!(is_legacy_python_systemd(
+            "ExecStart=/usr/bin/python3 /opt/mx_dpi.py daemon"
+        ));
+
+        let home = Path::new("/home/alice");
+        assert_eq!(
+            systemd_unit_path_for(home),
+            PathBuf::from("/home/alice/.config/systemd/user/mxdpi.service")
+        );
+        assert_eq!(
+            desktop_autostart_path_for(home),
+            PathBuf::from("/home/alice/.config/autostart/mxdpi.desktop")
+        );
+    }
+}

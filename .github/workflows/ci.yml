@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main, rust-migration]
+  pull_request:
+    branches: [main, rust-migration]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  test-and-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: mxdpi-linux-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: mxdpi-macos-arm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: mxdpi-windows-x86_64
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install Linux system dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libudev-dev libusb-1.0-0-dev libxkbcommon-dev libwayland-dev libgl-dev
+
+      - name: Clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Clippy (headless)
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
+
+      - name: Test (default features)
+        run: cargo test
+
+      - name: Test (headless)
+        run: cargo test --no-default-features
+
+      - name: Build release binaries
+        run: |
+          cargo build --release
+          cargo build --release --no-default-features
+
+      - name: Package Linux artifacts
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          mkdir -p dist/${{ matrix.artifact }}
+          cp target/release/mxdpi dist/${{ matrix.artifact }}/mxdpi
+          cp packaging/linux/99-logitech-mxdpi.rules dist/${{ matrix.artifact }}/
+          cp README.md dist/${{ matrix.artifact }}/
+          (cd dist/${{ matrix.artifact }} && sha256sum * > SHA256SUMS.txt)
+
+      - name: Package macOS .app bundle
+        if: matrix.os == 'macos-latest'
+        run: |
+          chmod +x packaging/macos/build_app.sh
+          ./packaging/macos/build_app.sh
+          mkdir -p dist/${{ matrix.artifact }}
+          cp -R "MX DPI Manager.app" dist/${{ matrix.artifact }}/
+          cp target/release/mxdpi dist/${{ matrix.artifact }}/mxdpi-cli
+          (cd dist/${{ matrix.artifact }} && zip -r -q "MX-DPI-Manager-macos-arm64.zip" "MX DPI Manager.app" mxdpi-cli && shasum -a 256 "MX-DPI-Manager-macos-arm64.zip" > SHA256SUMS.txt)
+
+      - name: Package Windows artifacts
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          ./packaging/windows/package.ps1 -OutDir "dist/${{ matrix.artifact }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}

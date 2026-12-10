@@ -123,3 +123,27 @@ pub fn uninstall_autostart(_include_legacy: bool) -> Result<Vec<String>, Platfor
         "Windows registry autostart is only supported on Windows".into(),
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_run_command_and_legacy_detection() {
+        let exe = Path::new(r"C:\Program Files\MX DPI Manager\mxdpi.exe");
+        assert_eq!(
+            format_windows_run_command(exe, true),
+            r#""C:\Program Files\MX DPI Manager\mxdpi.exe" daemon"#
+        );
+        assert_eq!(
+            format_windows_run_command(exe, false),
+            r#""C:\Program Files\MX DPI Manager\mxdpi.exe" tray"#
+        );
+        assert!(is_legacy_windows_command(
+            r#""C:\Python312\pythonw.exe" "C:\mx\mx_dpi.py" daemon"#
+        ));
+        assert!(!is_legacy_windows_command(
+            r#""C:\Program Files\MX DPI Manager\mxdpi-tray.exe""#
+        ));
+    }
+}

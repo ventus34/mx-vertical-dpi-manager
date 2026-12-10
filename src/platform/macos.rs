@@ -153,3 +153,42 @@ pub fn uninstall_autostart(include_legacy: bool) -> Result<Vec<String>, Platform
 
     Ok(removed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_home(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!("mxdpi_mac_test_{name}_{nanos}"));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn plist_rendering_and_legacy_detection() {
+        let exe = Path::new("/Applications/MX DPI Manager.app/Contents/MacOS/mxdpi");
+        let tray_plist = render_launch_agent_plist(exe, false);
+        assert!(tray_plist.contains(MACOS_LAUNCH_AGENT_LABEL));
+        assert!(tray_plist.contains("<string>tray</string>"));
+        assert!(!is_legacy_python_plist(&tray_plist));
+
+        let daemon_plist = render_launch_agent_plist(exe, true);
+        assert!(daemon_plist.contains("<string>daemon</string>"));
+
+        let escaped = render_launch_agent_plist(Path::new("/tmp/a&b<c>"), false);
+        assert!(escaped.contains("/tmp/a&amp;b&lt;c&gt;"));
+
+        let legacy_sample = "<string>com.logitech.mxdpi</string><string>/usr/bin/python3</string><string>mx_dpi.py</string>";
+        assert!(is_legacy_python_plist(legacy_sample));
+
+        let home = tmp_home("paths");
+        assert!(plist_path_for(&home).ends_with("com.local.mxdpi.plist"));
+        assert!(legacy_plist_path_for(&home).ends_with("com.logitech.mxdpi.plist"));
+        let _ = fs::remove_dir_all(&home);
+    }
+}
