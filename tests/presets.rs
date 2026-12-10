@@ -1,0 +1,156 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mx_dpi_manager::config::{
+    AppConfig, ConfigLoadStatus, ConfigStore, DEFAULT_DPI, load_config_from, parse_presets_csv,
+    validate_and_normalize_presets,
+};
+use mx_dpi_manager::controller::presets::next_preset;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mxdpi_test_{name}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self, file: &str) -> PathBuf {
+        self.0.join(file)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn config_legacy_aliases_and_canonical_wins() {
+    let tmp = TempDir::new("legacy");
+    let path = tmp.path("config.json");
+
+    // Pure legacy Python/README config
+    fs::write(
+        &path,
+        r#"{
+  "target_dpi": 1800,
+  "notify": false,
+  "presets": [800, 1200, 1800]
+}"#,
+    )
+    .unwrap();
+
+    let res = load_config_from(&path);
+    assert_eq!(res.config.current_dpi, 1800);
+    assert!(!res.config.show_notifications);
+    assert_eq!(res.config.presets, vec![800, 1200, 1800]);
+    assert!(res.config.auto_restore);
+    assert_eq!(res.config.check_interval, 3);
+    assert!(matches!(
+        res.status,
+        ConfigLoadStatus::MigratedLegacy {
+            backup_path: Some(_)
+        }
+    ));
+    assert!(tmp.path("config.json.legacy.bak").exists());
+
+    // Conflict: canonical keys must win over legacy aliases
+    let conflict_path = tmp.path("conflict.json");
+    fs::write(
+        &conflict_path,
+        r#"{
+  "schema_version": 1,
+  "current_dpi": 2400,
+  "target_dpi": 1000,
+  "show_notifications": true,
+  "notify": false
+}"#,
+    )
+    .unwrap();
+    let res2 = load_config_from(&conflict_path);
+    assert_eq!(res2.config.current_dpi, 2400);
+    assert!(res2.config.show_notifications);
+}
+
+#[test]
+fn corrupt_json_is_backed_up_and_never_overwritten() {
+    let tmp = TempDir::new("corrupt");
+    let path = tmp.path("config.json");
+    let raw_corrupt = "{ this is not valid json !!!";
+    fs::write(&path, raw_corrupt).unwrap();
+
+    let res = load_config_from(&path);
+    assert_eq!(res.config.current_dpi, DEFAULT_DPI);
+    assert!(res.warning.is_some());
+    match res.status {
+        ConfigLoadStatus::CorruptBackedUp { backup_path } => {
+            assert!(backup_path.exists());
+            assert_eq!(fs::read_to_string(&backup_path).unwrap(), raw_corrupt);
+        }
+        other => panic!("expected CorruptBackedUp, got {other:?}"),
+    }
+    // Original file was NOT silently overwritten
+    assert_eq!(fs::read_to_string(&path).unwrap(), raw_corrupt);
+}
+
+#[test]
+fn atomic_config_save_skips_unchanged_and_preserves_preset_order() {
+    let tmp = TempDir::new("atomic");
+    let path = tmp.path("config.json");
+    let mut store = ConfigStore::open_at(path.clone());
+
+    let cfg = AppConfig {
+        presets: vec![2400, 1000, 1000, 1800],
+        current_dpi: 1600,
+        ..AppConfig::default()
+    };
+
+    assert!(store.update_and_save(cfg.clone()).unwrap());
+    assert_eq!(store.get().presets, vec![2400, 1000, 1800]);
+    assert!(path.exists());
+
+    // Saving identical normalized config should avoid disk write
+    assert!(!store.update_and_save(store.get().clone()).unwrap());
+
+    assert_eq!(
+        parse_presets_csv("1000, 1400, 1400, 1800").unwrap(),
+        vec![1000, 1400, 1800]
+    );
+    assert!(parse_presets_csv(" , ").is_err());
+    assert!(validate_and_normalize_presets(&[]).is_err());
+}
+
+#[test]
+fn preset_cycling_rules_and_wraparound() {
+    let presets = vec![1000, 1400, 1800, 2400];
+
+    // Exact matches & wraparound
+    assert_eq!(next_preset(&presets, 1000), Some(1400));
+    assert_eq!(next_preset(&presets, 1400), Some(1800));
+    assert_eq!(next_preset(&presets, 1800), Some(2400));
+    assert_eq!(next_preset(&presets, 2400), Some(1000));
+
+    // Manual DPI outside list -> next higher preset in list, or wrap to first
+    assert_eq!(next_preset(&presets, 1200), Some(1400));
+    assert_eq!(next_preset(&presets, 800), Some(1000));
+    assert_eq!(next_preset(&presets, 3000), Some(1000));
+
+    // Single-element preset list
+    assert_eq!(next_preset(&[1600], 1600), Some(1600));
+    assert_eq!(next_preset(&[1600], 1000), Some(1600));
+
+    // Empty list
+    assert_eq!(next_preset(&[], 1000), None);
+}

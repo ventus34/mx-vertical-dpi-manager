@@ -295,6 +295,10 @@ where
             seen_logical.insert(key);
             active_transports.insert(id.clone());
             detected.push(dev);
+
+            if !is_receiver {
+                break;
+            }
         }
 
         if transport_disconnected {
