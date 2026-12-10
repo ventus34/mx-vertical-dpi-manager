@@ -2,7 +2,9 @@ use std::collections::{HashMap, VecDeque};
 
 use mx_dpi_manager::hidpp::HidppError;
 use mx_dpi_manager::hidpp::discovery::mock::MockEnumerator;
-use mx_dpi_manager::hidpp::discovery::{TransportPool, discover_devices};
+use mx_dpi_manager::hidpp::discovery::{
+    TransportPool, deduplicate_candidate_transports, discover_devices,
+};
 use mx_dpi_manager::hidpp::features::battery::{
     BatteryChargeStatus, BatteryLevel, parse_battery_status, parse_unified_battery,
 };
@@ -56,129 +58,137 @@ fn attach_receiver_responder(
     mock: &mut MockTransport,
     devices: HashMap<u8, std::sync::Arc<std::sync::Mutex<SimDevice>>>,
 ) {
-    mock.set_responder(move |req, reads: &mut VecDeque<Result<Vec<u8>, HidppError>>| {
-        let dev_idx = req[1];
-        let feat_idx = req[2];
-        let fn_id = req[3] >> 4;
-        let sw_id = req[3] & 0x0F;
+    mock.set_responder(
+        move |req, reads: &mut VecDeque<Result<Vec<u8>, HidppError>>| {
+            let dev_idx = req[1];
+            let feat_idx = req[2];
+            let fn_id = req[3] >> 4;
+            let sw_id = req[3] & 0x0F;
 
-        let Some(dev_arc) = devices.get(&dev_idx) else {
-            reads.push_back(Ok(error_v2(dev_idx, feat_idx, fn_id, sw_id, 0x01)));
-            return;
-        };
-        let mut dev = dev_arc.lock().unwrap();
+            let Some(dev_arc) = devices.get(&dev_idx) else {
+                reads.push_back(Ok(error_v2(dev_idx, feat_idx, fn_id, sw_id, 0x01)));
+                return;
+            };
+            let mut dev = dev_arc.lock().unwrap();
 
-        match feat_idx {
-            0x00 => {
-                // Root feature: map requested feature ID
-                let feat_id = u16::from_be_bytes([req[4], req[5]]);
-                let idx = match feat_id {
-                    FEATURE_FEATURE_SET => 0x01,
-                    FEATURE_DEVICE_NAME => 0x02,
-                    FEATURE_UNIFIED_BATTERY => 0x03,
-                    FEATURE_ADJUSTABLE_DPI if dev.supports_dpi => 0x04,
-                    FEATURE_REPROG_CONTROLS_V4 if !dev.divertable_cids.is_empty() => 0x05,
-                    _ => 0x00,
-                };
-                reads.push_back(Ok(reply(dev_idx, 0x00, fn_id, sw_id, &[idx])));
-            }
-            0x02 => {
-                // Device name
-                let bytes = dev.name.as_bytes();
-                if fn_id == 0x00 {
-                    reads.push_back(Ok(reply(dev_idx, 0x02, 0x00, sw_id, &[bytes.len() as u8])));
-                } else {
-                    let offset = usize::from(req[4]).min(bytes.len());
-                    reads.push_back(Ok(reply(dev_idx, 0x02, 0x01, sw_id, &bytes[offset..])));
+            match feat_idx {
+                0x00 => {
+                    // Root feature: map requested feature ID
+                    let feat_id = u16::from_be_bytes([req[4], req[5]]);
+                    let idx = match feat_id {
+                        FEATURE_FEATURE_SET => 0x01,
+                        FEATURE_DEVICE_NAME => 0x02,
+                        FEATURE_UNIFIED_BATTERY => 0x03,
+                        FEATURE_ADJUSTABLE_DPI if dev.supports_dpi => 0x04,
+                        FEATURE_REPROG_CONTROLS_V4 if !dev.divertable_cids.is_empty() => 0x05,
+                        _ => 0x00,
+                    };
+                    reads.push_back(Ok(reply(dev_idx, 0x00, fn_id, sw_id, &[idx])));
                 }
-            }
-            0x03 => {
-                // Unified battery: 78% Good (0x04), Charging (0x01), external power = 1
-                reads.push_back(Ok(reply(
-                    dev_idx,
-                    0x03,
-                    fn_id,
-                    sw_id,
-                    &[78, 0x04, 0x01, 0x01],
-                )));
-            }
-            0x04 => {
-                // Adjustable DPI
-                match fn_id {
-                    0x01 => {
-                        // getSensorDpiList: sensorIdx=0, start=400, step=50 (0xE032), end=4000
+                0x02 => {
+                    // Device name
+                    let bytes = dev.name.as_bytes();
+                    if fn_id == 0x00 {
                         reads.push_back(Ok(reply(
                             dev_idx,
-                            0x04,
-                            0x01,
-                            sw_id,
-                            &[0x00, 0x01, 0x90, 0xE0, 0x32, 0x0F, 0xA0, 0x00, 0x00],
-                        )));
-                    }
-                    0x02 => {
-                        let c = dev.current_dpi.to_be_bytes();
-                        let d = dev.default_dpi.to_be_bytes();
-                        reads.push_back(Ok(reply(
-                            dev_idx,
-                            0x04,
                             0x02,
-                            sw_id,
-                            &[0x00, c[0], c[1], d[0], d[1]],
-                        )));
-                    }
-                    0x03 => {
-                        let req_dpi = u16::from_be_bytes([req[5], req[6]]);
-                        dev.current_dpi = dev.force_mismatch_dpi.unwrap_or(req_dpi);
-                        let echo = if dev.echo_dpi_on_set { req_dpi } else { 0 };
-                        let e = echo.to_be_bytes();
-                        reads.push_back(Ok(reply(
-                            dev_idx,
-                            0x04,
-                            0x03,
-                            sw_id,
-                            &[0x00, e[0], e[1]],
-                        )));
-                    }
-                    _ => {}
-                }
-            }
-            0x05 => {
-                // Reprog controls V4
-                match fn_id {
-                    0x00 => {
-                        reads.push_back(Ok(reply(
-                            dev_idx,
-                            0x05,
                             0x00,
                             sw_id,
-                            &[dev.divertable_cids.len() as u8],
+                            &[bytes.len() as u8],
                         )));
+                    } else {
+                        let offset = usize::from(req[4]).min(bytes.len());
+                        reads.push_back(Ok(reply(dev_idx, 0x02, 0x01, sw_id, &bytes[offset..])));
                     }
-                    0x01 => {
-                        let idx = usize::from(req[4]);
-                        let cid = dev.divertable_cids[idx];
-                        let cid_b = cid.to_be_bytes();
-                        // flags1=0x20 (FLAG_DIVERTABLE)
-                        reads.push_back(Ok(reply(
-                            dev_idx,
-                            0x05,
-                            0x01,
-                            sw_id,
-                            &[cid_b[0], cid_b[1], 0x00, 0x50, 0x20, 0x00, 0x00, 0x00, 0x00],
-                        )));
-                    }
-                    0x03 => {
-                        let cid = u16::from_be_bytes([req[4], req[5]]);
-                        let flags = req[6];
-                        dev.diverted_flags.insert(cid, flags);
-                        reads.push_back(Ok(reply(dev_idx, 0x05, 0x03, sw_id, &req[4..9])));
-                    }
-                    _ => {}
                 }
+                0x03 => {
+                    // Unified battery: 78% Good (0x04), Charging (0x01), external power = 1
+                    reads.push_back(Ok(reply(
+                        dev_idx,
+                        0x03,
+                        fn_id,
+                        sw_id,
+                        &[78, 0x04, 0x01, 0x01],
+                    )));
+                }
+                0x04 => {
+                    // Adjustable DPI
+                    match fn_id {
+                        0x01 => {
+                            // getSensorDpiList: sensorIdx=0, start=400, step=50 (0xE032), end=4000
+                            reads.push_back(Ok(reply(
+                                dev_idx,
+                                0x04,
+                                0x01,
+                                sw_id,
+                                &[0x00, 0x01, 0x90, 0xE0, 0x32, 0x0F, 0xA0, 0x00, 0x00],
+                            )));
+                        }
+                        0x02 => {
+                            let c = dev.current_dpi.to_be_bytes();
+                            let d = dev.default_dpi.to_be_bytes();
+                            reads.push_back(Ok(reply(
+                                dev_idx,
+                                0x04,
+                                0x02,
+                                sw_id,
+                                &[0x00, c[0], c[1], d[0], d[1]],
+                            )));
+                        }
+                        0x03 => {
+                            let req_dpi = u16::from_be_bytes([req[5], req[6]]);
+                            dev.current_dpi = dev.force_mismatch_dpi.unwrap_or(req_dpi);
+                            let echo = if dev.echo_dpi_on_set { req_dpi } else { 0 };
+                            let e = echo.to_be_bytes();
+                            reads.push_back(Ok(reply(
+                                dev_idx,
+                                0x04,
+                                0x03,
+                                sw_id,
+                                &[0x00, e[0], e[1]],
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                0x05 => {
+                    // Reprog controls V4
+                    match fn_id {
+                        0x00 => {
+                            reads.push_back(Ok(reply(
+                                dev_idx,
+                                0x05,
+                                0x00,
+                                sw_id,
+                                &[dev.divertable_cids.len() as u8],
+                            )));
+                        }
+                        0x01 => {
+                            let idx = usize::from(req[4]);
+                            let cid = dev.divertable_cids[idx];
+                            let cid_b = cid.to_be_bytes();
+                            // flags1=0x20 (FLAG_DIVERTABLE)
+                            reads.push_back(Ok(reply(
+                                dev_idx,
+                                0x05,
+                                0x01,
+                                sw_id,
+                                &[cid_b[0], cid_b[1], 0x00, 0x50, 0x20, 0x00, 0x00, 0x00, 0x00],
+                            )));
+                        }
+                        0x03 => {
+                            let cid = u16::from_be_bytes([req[4], req[5]]);
+                            let flags = req[6];
+                            dev.diverted_flags.insert(cid, flags);
+                            reads.push_back(Ok(reply(dev_idx, 0x05, 0x03, sw_id, &req[4..9])));
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-    });
+        },
+    );
 }
 
 #[test]
@@ -256,13 +266,21 @@ fn shares_receiver_transport_safely_and_ranks_dpi_device_first() {
     let diverted = mouse_dev.set_top_buttons_diverted(disp, true).unwrap();
     assert_eq!(diverted, vec![CID_TOP_BUTTON_DPI]);
     assert_eq!(
-        mouse.lock().unwrap().diverted_flags.get(&CID_TOP_BUTTON_DPI),
+        mouse
+            .lock()
+            .unwrap()
+            .diverted_flags
+            .get(&CID_TOP_BUTTON_DPI),
         Some(&0x03) // divert | dvalid
     );
 
     mouse_dev.release_diverted_controls(disp);
     assert_eq!(
-        mouse.lock().unwrap().diverted_flags.get(&CID_TOP_BUTTON_DPI),
+        mouse
+            .lock()
+            .unwrap()
+            .diverted_flags
+            .get(&CID_TOP_BUTTON_DPI),
         Some(&0x02) // dvalid only (undivert)
     );
 }
@@ -466,9 +484,11 @@ fn control_selection_and_button_press_release_transitions() {
         vec![CID_TOP_BUTTON_DPI]
     );
     // Held repeat (still 0x00FD) -> no new press
-    assert!(tracker
-        .process_event(0x00, &[0x00, 0xFD, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-        .is_empty());
+    assert!(
+        tracker
+            .process_event(0x00, &[0x00, 0xFD, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+            .is_empty()
+    );
     // Simultaneous press of 0x00D7 while 0x00FD held -> only 0x00D7 new
     assert_eq!(
         tracker.process_event(0x00, &[0x00, 0xFD, 0x00, 0xD7, 0x00, 0x00, 0x00, 0x00]),
@@ -481,4 +501,32 @@ fn control_selection_and_button_press_release_transitions() {
         tracker.process_event(0x00, &[0x00, 0xFD, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
         vec![CID_TOP_BUTTON_DPI]
     );
+}
+
+#[test]
+fn deduplicates_identical_os_paths_across_usages() {
+    let mk = |path: &str, usage: u16| TransportId {
+        path: path.into(),
+        vendor_id: 0x046D,
+        product_id: 0xC52B,
+        serial_number: None,
+        interface_number: 2,
+        usage_page: 0xFF00,
+        usage,
+        product_string: Some("USB Receiver".into()),
+    };
+
+    let raw = vec![
+        mk("DevSrvsID:4295732375", 0x0001),
+        mk("DevSrvsID:4295732375", 0x0002),
+        mk("DevSrvsID:4295732375", 0x0004),
+        mk("DevSrvsID:4295739999", 0x0001),
+    ];
+
+    let deduped = deduplicate_candidate_transports(raw);
+    assert_eq!(deduped.len(), 2);
+    assert_eq!(deduped[0].path, "DevSrvsID:4295732375");
+    assert_eq!(deduped[0].usage, 0x0002);
+    assert_eq!(deduped[1].path, "DevSrvsID:4295739999");
+    assert_eq!(deduped[1].usage, 0x0001);
 }

@@ -56,8 +56,7 @@ pub struct HidapiEnumerator;
 
 impl HidapiEnumerator {
     pub fn list_logitech_interfaces() -> Result<Vec<TransportId>, HidppError> {
-        let api =
-            hidapi::HidApi::new().map_err(|e| HidppError::TransportRead(e.to_string()))?;
+        let api = hidapi::HidApi::new().map_err(|e| HidppError::TransportRead(e.to_string()))?;
         let mut results = Vec::new();
         let filter_usage = cfg!(any(target_os = "macos", target_os = "windows"));
 
@@ -83,8 +82,30 @@ impl HidapiEnumerator {
             });
         }
 
-        Ok(results)
+        Ok(deduplicate_candidate_transports(results))
     }
+}
+
+/// Collapse multiple HID usage entries sharing the exact same OS `path` (e.g. macOS IOKit
+/// reporting usages `0x0001`, `0x0002`, `0x0004` for one `DevSrvsID` handle), preferring
+/// usage `0x0002` (HID++ long reports) while keeping distinct paths separate.
+pub fn deduplicate_candidate_transports(raw: Vec<TransportId>) -> Vec<TransportId> {
+    let mut out: Vec<TransportId> = Vec::with_capacity(raw.len());
+    let mut path_to_idx: HashMap<String, usize> = HashMap::new();
+
+    for candidate in raw {
+        if let Some(&existing_idx) = path_to_idx.get(&candidate.path) {
+            if out[existing_idx].usage != 0x0002 && candidate.usage == 0x0002 {
+                out[existing_idx] = candidate;
+            }
+        } else {
+            let idx = out.len();
+            path_to_idx.insert(candidate.path.clone(), idx);
+            out.push(candidate);
+        }
+    }
+
+    out
 }
 
 impl TransportEnumerator<HidapiTransport> for HidapiEnumerator {
@@ -93,8 +114,7 @@ impl TransportEnumerator<HidapiTransport> for HidapiEnumerator {
     }
 
     fn open_transport(&self, id: &TransportId) -> Result<HidapiTransport, HidppError> {
-        let api =
-            hidapi::HidApi::new().map_err(|e| HidppError::TransportRead(e.to_string()))?;
+        let api = hidapi::HidApi::new().map_err(|e| HidppError::TransportRead(e.to_string()))?;
         let c_path = std::ffi::CString::new(id.path.as_str())
             .map_err(|e| HidppError::TransportRead(format!("invalid HID path: {e}")))?;
         let device = api
@@ -196,7 +216,7 @@ where
     T: HidTransport,
     C: Clock + Clone,
 {
-    let candidates = enumerator.enumerate_candidates()?;
+    let candidates = deduplicate_candidate_transports(enumerator.enumerate_candidates()?);
     let mut detected: Vec<LogicalDevice> = Vec::new();
     let mut seen_logical: HashSet<(TransportId, u8)> = HashSet::new();
     let mut active_transports: HashSet<TransportId> = HashSet::new();
@@ -233,15 +253,15 @@ where
             }
 
             let mut cache = HashMap::new();
-            let name_idx = match resolve_feature_index(disp, dev_idx, &mut cache, FEATURE_DEVICE_NAME)
-            {
-                Ok(v) => v,
-                Err(HidppError::Disconnected(_)) => {
-                    transport_disconnected = true;
-                    break;
-                }
-                Err(_) => continue,
-            };
+            let name_idx =
+                match resolve_feature_index(disp, dev_idx, &mut cache, FEATURE_DEVICE_NAME) {
+                    Ok(v) => v,
+                    Err(HidppError::Disconnected(_)) => {
+                        transport_disconnected = true;
+                        break;
+                    }
+                    Err(_) => continue,
+                };
 
             let feat_set_idx =
                 match resolve_feature_index(disp, dev_idx, &mut cache, FEATURE_FEATURE_SET) {
@@ -280,14 +300,8 @@ where
                 .unwrap_or(fallback_name);
 
             let conn_kind = infer_connection_kind(&id);
-            let mut dev = LogicalDevice::new(
-                id.clone(),
-                dev_idx,
-                name,
-                conn_kind,
-                supports_dpi,
-                cache,
-            );
+            let mut dev =
+                LogicalDevice::new(id.clone(), dev_idx, name, conn_kind, supports_dpi, cache);
             if supports_dpi {
                 let _ = dev.get_supported_dpi(disp);
             }
