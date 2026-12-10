@@ -336,14 +336,10 @@ impl TrayApplication {
                 });
             }
             MenuAction::ToggleAutostart => {
-                if self.autostart.installed {
-                    if let Err(e) = platform::uninstall_autostart(false) {
-                        warn!(error = %e, "failed to disable autostart");
-                    }
-                } else if let Err(e) = platform::install_autostart(false, false) {
-                    warn!(error = %e, "failed to enable autostart");
+                match platform::set_tray_autostart(!self.autostart.installed) {
+                    Ok(status) => self.autostart = status,
+                    Err(e) => warn!(error = %e, "failed to update autostart"),
                 }
-                self.autostart = platform::autostart_status();
                 self.refresh_tray_visuals();
             }
             #[cfg(feature = "settings-ui")]

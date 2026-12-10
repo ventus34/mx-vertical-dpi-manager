@@ -180,11 +180,17 @@ fn resolve_dpi_feature<T: HidTransport, C: Clock>(
     Ok(None)
 }
 
-fn read_extended_dpi_raw<T: HidTransport, C: Clock>(
+struct ExtendedDpiReading {
+    x: DpiReading,
+    has_y: bool,
+    lod: u8,
+}
+
+fn read_extended_dpi<T: HidTransport, C: Clock>(
     dispatcher: &mut TransportDispatcher<T, C>,
     device_index: u8,
     feat_idx: u8,
-) -> Result<(u16, u16, u8), HidppError> {
+) -> Result<ExtendedDpiReading, HidppError> {
     let resp = dispatcher.send_request(
         device_index,
         feat_idx,
@@ -192,19 +198,23 @@ fn read_extended_dpi_raw<T: HidTransport, C: Clock>(
         &[0x00],
         DEFAULT_REQUEST_TIMEOUT,
     )?;
-    if resp.param_len < 5 {
+    if resp.param_len < 10 || resp.params[0] != 0 {
         return Err(HidppError::MalformedPayload(
-            "extended getSensorDpi response too short".into(),
+            "invalid extended getSensorDpi response for sensor 0".into(),
         ));
     }
-    let dpi_x = u16::from_be_bytes([resp.params[1], resp.params[2]]);
-    let dpi_y = u16::from_be_bytes([resp.params[3], resp.params[4]]);
-    let lod = if resp.param_len >= 6 {
-        resp.params[5]
-    } else {
-        0
-    };
-    Ok((dpi_x, dpi_y, lod))
+    let raw_x = u16::from_be_bytes([resp.params[1], resp.params[2]]);
+    let default_x = u16::from_be_bytes([resp.params[3], resp.params[4]]);
+    // Both current and default Y are zero on sensors without independent Y-axis DPI.
+    let has_y = resp.params[5..9] != [0; 4];
+    Ok(ExtendedDpiReading {
+        x: DpiReading {
+            current: if raw_x == 0 { default_x } else { raw_x },
+            default: default_x,
+        },
+        has_y,
+        lod: resp.params[9],
+    })
 }
 
 /// Query current and default DPI (`0x2201` Fn 2, or `0x2202` Fn 5 fallback).
@@ -241,11 +251,8 @@ pub fn read_dpi<T: HidTransport, C: Clock>(
             Ok(Some(DpiReading { current, default }))
         }
         DpiFeatureKind::Extended(feat_idx) => {
-            let (dpi_x, _dpi_y, _lod) = read_extended_dpi_raw(dispatcher, device_index, feat_idx)?;
-            Ok(Some(DpiReading {
-                current: dpi_x,
-                default: dpi_x,
-            }))
+            let reading = read_extended_dpi(dispatcher, device_index, feat_idx)?;
+            Ok(Some(reading.x))
         }
     }
 }
@@ -324,10 +331,8 @@ pub fn write_dpi<T: HidTransport, C: Clock>(
             }
         }
         DpiFeatureKind::Extended(feat_idx) => {
-            // Extended setSensorDpi (Fn 6): sensorIdx=0, dpiX, dpiY=dpi, lod (preserved)
-            let lod = read_extended_dpi_raw(dispatcher, device_index, feat_idx)
-                .map(|(_, _, lod)| lod)
-                .unwrap_or(0);
+            let reading = read_extended_dpi(dispatcher, device_index, feat_idx)?;
+            let dpi_y = if reading.has_y { dpi_bytes } else { [0; 2] };
             let resp = dispatcher.send_request(
                 device_index,
                 feat_idx,
@@ -336,9 +341,9 @@ pub fn write_dpi<T: HidTransport, C: Clock>(
                     0x00,
                     dpi_bytes[0],
                     dpi_bytes[1],
-                    dpi_bytes[0],
-                    dpi_bytes[1],
-                    lod,
+                    dpi_y[0],
+                    dpi_y[1],
+                    reading.lod,
                 ],
                 DEFAULT_REQUEST_TIMEOUT,
             )?;

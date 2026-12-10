@@ -57,9 +57,10 @@ cargo build --release --no-default-features
 - **Linux (`udev` rule for unprivileged `hidraw` access):**
   ```sh
   sudo cp target/release/mxdpi /usr/local/bin/
-  sudo cp packaging/linux/99-logitech-mxdpi.rules /etc/udev/rules.d/
-  sudo udevadm control --reload-rules && sudo udevadm trigger
+  sudo cp packaging/linux/69-logitech-mxdpi.rules /etc/udev/rules.d/
+  sudo udevadm control --reload-rules
   ```
+  Reconnect the mouse or USB receiver after reloading the rules.
 
 ---
 
@@ -82,7 +83,7 @@ Running `mxdpi` with no subcommand starts tray mode (equivalent to `mxdpi tray`)
 ### Platform & Permission Notes
 
 - **macOS:** Accessing raw Logitech HID devices requires **System Settings → Privacy & Security → Input Monitoring** permission for **MX DPI Manager** (or your terminal when using the CLI).
-- **Linux:** Requires `udev` access to `/dev/hidraw*` (provided by `packaging/linux/99-logitech-mxdpi.rules`). Tray mode uses D-Bus StatusNotifierItem (`ksni`); for minimal sessions without a tray host, use `mxdpi daemon`.
+- **Linux:** Requires `udev` access to `/dev/hidraw*` (provided by `packaging/linux/69-logitech-mxdpi.rules`). Tray mode uses D-Bus StatusNotifierItem (`ksni`); for minimal sessions without a tray host, use `mxdpi daemon`.
 - **Windows:** Use `mxdpi-tray.exe` for tray startup without a console window, and `mxdpi.exe` for terminal commands.
 - **Logi Options / Logi Options+:** Close Logi Options+ before running `mxdpi` to avoid concurrent HID++ writes and button-diversion conflicts.
 

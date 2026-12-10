@@ -786,6 +786,211 @@ fn unverified_ack_cycles_and_cli_overrides_survive_dpi_persist() {
     assert!(disk_cfg.get().top_button_cycle);
 }
 
+type TestWorker = HidWorker<MockEnumerator, MockTransport, FakeClock>;
+
+struct ConnectedWorker {
+    temp: TempDir,
+    worker: TestWorker,
+    commands: mpsc::Sender<CommandRequest>,
+    hardware: Arc<Mutex<HardwareSim>>,
+}
+
+impl ConnectedWorker {
+    fn new(case: &str, options: WorkerOptions) -> Self {
+        let temp = TempDir::new(case);
+        let clock = FakeClock::new();
+        let enumerator = MockEnumerator::new();
+        let hardware = Arc::new(Mutex::new(HardwareSim {
+            current_dpi: 1400,
+            default_dpi: 1000,
+            ..Default::default()
+        }));
+        let id = TransportId {
+            path: "bt://mock-mx-vertical".into(),
+            vendor_id: 0x046D,
+            product_id: 0xB020,
+            serial_number: None,
+            interface_number: 0,
+            usage_page: 0xFF43,
+            usage: 1,
+            product_string: Some("MX Vertical".into()),
+        };
+        let sim_clock = clock.clone();
+        let sim_hardware = hardware.clone();
+        enumerator.register_transport(id.clone(), move || {
+            Ok(make_mouse_transport(
+                id.clone(),
+                sim_clock.clone(),
+                sim_hardware.clone(),
+            ))
+        });
+        let (commands, rx) = mpsc::channel();
+        let config = ConfigStore::open_at(temp.path("config.json"));
+        let mut worker = HidWorker::new(enumerator, clock, config, rx, None, options);
+        assert!(worker.step_nonblocking());
+        assert_eq!(
+            worker.snapshot().connection_state,
+            ConnectionState::Connected
+        );
+        Self {
+            temp,
+            worker,
+            commands,
+            hardware,
+        }
+    }
+
+    fn command(&mut self, command: Command) -> CommandOutcome {
+        let (reply, response) = mpsc::channel();
+        self.commands
+            .send(CommandRequest {
+                command,
+                reply: Some(reply),
+            })
+            .unwrap();
+        assert!(self.worker.step_nonblocking());
+        response.try_recv().unwrap()
+    }
+
+    fn saved_config(&self) -> ConfigStore {
+        ConfigStore::open_at(self.temp.path("config.json"))
+    }
+}
+
+#[test]
+fn cycling_skips_presets_outside_the_sensor_step() {
+    let mut device = ConnectedWorker::new("skip_unsupported_preset", WorkerOptions::default());
+    assert!(matches!(
+        device.command(Command::UpdatePresets(vec![1400, 1425, 1800])),
+        CommandOutcome::Ack(_)
+    ));
+    device.hardware.lock().unwrap().reject_dpi = Some(1425);
+
+    let first = device.command(Command::CyclePreset);
+    let second = device.command(Command::CyclePreset);
+    assert!(matches!(
+        first,
+        CommandOutcome::DpiApplied {
+            outcome: SetDpiOutcome::Confirmed { dpi: 1800 },
+            ..
+        }
+    ));
+    assert!(matches!(
+        second,
+        CommandOutcome::DpiApplied {
+            outcome: SetDpiOutcome::Confirmed { dpi: 1400 },
+            ..
+        }
+    ));
+    assert_eq!(device.hardware.lock().unwrap().set_dpi_calls, [1800, 1400]);
+    assert_eq!(device.saved_config().get().presets, [1400, 1425, 1800]);
+}
+
+#[test]
+fn dpi_save_failure_reports_partial_success_and_can_be_retried() {
+    let mut device = ConnectedWorker::new("retry_dpi_save", WorkerOptions::default());
+    let config_file = device.temp.path("config.json");
+    fs::create_dir(&config_file).unwrap();
+    let set = Command::SetDpi {
+        dpi: 1800,
+        persist: true,
+    };
+
+    let CommandOutcome::Error(error) = device.command(set.clone()) else {
+        panic!("expected a persistence error");
+    };
+    assert!(error.contains("Device accepted 1800 DPI"));
+    assert_eq!(device.hardware.lock().unwrap().current_dpi, 1800);
+    assert_eq!(device.saved_config().get().current_dpi, 1400);
+    assert!(matches!(
+        device.command(Command::Refresh),
+        CommandOutcome::Ack(_)
+    ));
+    assert_eq!(
+        device.worker.snapshot().last_error.as_deref(),
+        Some(error.as_str())
+    );
+    assert_eq!(
+        device.worker.snapshot().dpi_sync_state,
+        DpiSyncState::Confirmed
+    );
+
+    fs::remove_dir(config_file).unwrap();
+    assert!(matches!(
+        device.command(set),
+        CommandOutcome::DpiApplied { .. }
+    ));
+    assert_eq!(device.saved_config().get().current_dpi, 1800);
+    assert!(device.worker.snapshot().last_error.is_none());
+}
+
+#[test]
+fn preference_changes_keep_unrelated_cli_overrides_session_only() {
+    let mut device = ConnectedWorker::new(
+        "session_only_overrides",
+        WorkerOptions {
+            override_presets: Some(vec![800, 1600]),
+            override_button_cycle: Some(false),
+            override_interval_secs: Some(12),
+            ..WorkerOptions::default()
+        },
+    );
+    assert!(matches!(
+        device.command(Command::SetShowNotifications(false)),
+        CommandOutcome::Ack(_)
+    ));
+    assert!(matches!(
+        device.command(Command::SetAutoRestore(false)),
+        CommandOutcome::Ack(_)
+    ));
+
+    let saved = device.saved_config();
+    assert_eq!(saved.get().presets, [1000, 1400, 1800, 2400]);
+    assert!(saved.get().top_button_cycle);
+    assert_eq!(saved.get().check_interval, 3);
+    assert!(!saved.get().show_notifications);
+    assert!(!saved.get().auto_restore);
+    let effective = device.worker.active_config();
+    assert_eq!(effective.presets, [800, 1600]);
+    assert!(!effective.top_button_cycle);
+    assert_eq!(effective.check_interval, 12);
+
+    assert!(matches!(
+        device.command(Command::UpdatePresets(vec![1000, 2000])),
+        CommandOutcome::Ack(_)
+    ));
+    assert_eq!(device.worker.active_config().presets, [1000, 2000]);
+    assert!(!device.worker.active_config().top_button_cycle);
+    assert!(device.saved_config().get().top_button_cycle);
+    assert!(matches!(
+        device.command(Command::SetButtonCycle(true)),
+        CommandOutcome::Ack(_)
+    ));
+    assert!(device.worker.active_config().top_button_cycle);
+    assert_eq!(device.saved_config().get().check_interval, 3);
+}
+
+#[test]
+fn each_distinct_button_press_in_a_poll_advances_the_cycle() {
+    let mut device = ConnectedWorker::new("multiple_button_presses", WorkerOptions::default());
+    let [high, low] = CID_TOP_BUTTON_DPI.to_be_bytes();
+    {
+        let mut hardware = device.hardware.lock().unwrap();
+        for buttons in [[high, low], [0, 0], [high, low]] {
+            hardware
+                .pending_events
+                .push_back(Ok(reply(0xFF, 0x05, 0, 0, &buttons)));
+        }
+    }
+    assert!(matches!(
+        device.command(Command::Refresh),
+        CommandOutcome::Ack(_)
+    ));
+    assert!(device.worker.step_nonblocking());
+    assert_eq!(device.hardware.lock().unwrap().set_dpi_calls, [1800, 2400]);
+    assert_eq!(device.saved_config().get().current_dpi, 2400);
+}
+
 type TransportFactory = Box<dyn FnMut() -> Result<MockTransport, HidppError> + Send>;
 
 #[derive(Clone, Default)]

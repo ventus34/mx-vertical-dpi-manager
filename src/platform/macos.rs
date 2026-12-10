@@ -127,6 +127,15 @@ pub fn install_autostart(
     Ok(autostart_status())
 }
 
+/// Remove the plist for future logins. The current login session keeps its loaded agent.
+pub(super) fn remove_autostart_plist(home: &Path) -> Result<(), PlatformError> {
+    match fs::remove_file(plist_path_for(home)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub fn uninstall_autostart(include_legacy: bool) -> Result<Vec<String>, PlatformError> {
     let home = user_home_dir();
     let mut removed = Vec::new();
@@ -136,7 +145,7 @@ pub fn uninstall_autostart(include_legacy: bool) -> Result<Vec<String>, Platform
         let _ = Command::new("launchctl")
             .args(["unload", &plist.to_string_lossy()])
             .output();
-        fs::remove_file(&plist)?;
+        remove_autostart_plist(&home)?;
         removed.push(plist.display().to_string());
     }
 
@@ -189,6 +198,26 @@ mod tests {
         let home = tmp_home("paths");
         assert!(plist_path_for(&home).ends_with("com.local.mxdpi.plist"));
         assert!(legacy_plist_path_for(&home).ends_with("com.logitech.mxdpi.plist"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn disabling_tray_autostart_removes_only_the_current_plist() {
+        let home = tmp_home("disable_tray");
+        let plist = plist_path_for(&home);
+        let legacy = legacy_plist_path_for(&home);
+        fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        fs::write(
+            &plist,
+            render_launch_agent_plist(Path::new("/tmp/mxdpi"), false),
+        )
+        .unwrap();
+        fs::write(&legacy, "legacy plist").unwrap();
+
+        remove_autostart_plist(&home).unwrap();
+        remove_autostart_plist(&home).unwrap();
+        assert!(!plist.exists());
+        assert!(legacy.exists());
         let _ = fs::remove_dir_all(&home);
     }
 }

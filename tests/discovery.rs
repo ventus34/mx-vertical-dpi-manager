@@ -583,12 +583,29 @@ fn extended_adjustable_dpi_reads_and_preserves_lod() {
                 0x05 => {
                     let x = st.0.to_be_bytes();
                     let y = st.1.to_be_bytes();
+                    let default_x = 800u16.to_be_bytes();
+                    let default_y = if st.1 == 0 {
+                        [0; 2]
+                    } else {
+                        900u16.to_be_bytes()
+                    };
                     reads.push_back(Ok(reply(
                         dev_idx,
                         0x06,
                         0x05,
                         sw_id,
-                        &[0x00, x[0], x[1], y[0], y[1], st.2],
+                        &[
+                            0,
+                            x[0],
+                            x[1],
+                            default_x[0],
+                            default_x[1],
+                            y[0],
+                            y[1],
+                            default_y[0],
+                            default_y[1],
+                            st.2,
+                        ],
                     )));
                 }
                 0x06 => {
@@ -618,10 +635,36 @@ fn extended_adjustable_dpi_reads_and_preserves_lod() {
 
     let reading = read_dpi(&mut disp, 0x01, &mut cache).unwrap().unwrap();
     assert_eq!(reading.current, 1600);
-    // Must NOT confuse dpiY (1200) with default_dpi
-    assert_eq!(reading.default, 1600);
+    assert_eq!(reading.default, 800);
 
     let outcome = write_dpi(&mut disp, 0x01, &mut cache, 2000).unwrap();
     assert_eq!(outcome, SetDpiOutcome::Confirmed { dpi: 2000 });
-    assert_eq!(state.lock().unwrap().3, 0x02);
+    assert_eq!(*state.lock().unwrap(), (2000, 2000, 0x02, 0x02));
+
+    // A sensor with no independent Y axis expects zero in the Y field.
+    state.lock().unwrap().1 = 0;
+    let outcome = write_dpi(&mut disp, 0x01, &mut cache, 1800).unwrap();
+    assert_eq!(outcome, SetDpiOutcome::Confirmed { dpi: 1800 });
+    assert_eq!(*state.lock().unwrap(), (1800, 0, 0x02, 0x02));
+}
+
+#[test]
+fn extended_dpi_write_requires_a_successful_lod_read() {
+    let clock = FakeClock::new();
+    let mock = MockTransport::new("usb://extended-read-timeout", 0xC548).with_clock(clock.clone());
+    let mut dispatcher = TransportDispatcher::with_clock(mock, clock);
+    let mut cache = HashMap::from([
+        (FEATURE_ADJUSTABLE_DPI, 0),
+        (FEATURE_EXTENDED_ADJUSTABLE_DPI, 6),
+    ]);
+    let result = write_dpi(&mut dispatcher, 0x01, &mut cache, 1800);
+
+    assert!(matches!(
+        result,
+        Err(HidppError::Timeout {
+            function_id: 0x05,
+            ..
+        })
+    ));
+    assert_eq!(dispatcher.transport().written_output.len(), 1);
 }

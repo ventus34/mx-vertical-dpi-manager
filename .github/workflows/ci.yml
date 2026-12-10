@@ -81,7 +81,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           cp target/release/mxdpi dist/${{ matrix.artifact }}/mxdpi
-          cp packaging/linux/99-logitech-mxdpi.rules dist/${{ matrix.artifact }}/
+          cp packaging/linux/69-logitech-mxdpi.rules dist/${{ matrix.artifact }}/
           cp README.md dist/${{ matrix.artifact }}/
           (cd dist/${{ matrix.artifact }} && sha256sum * > SHA256SUMS.txt)
 

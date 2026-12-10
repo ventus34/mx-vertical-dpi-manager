@@ -432,18 +432,16 @@ fn run_set(dpi: u16, persist: bool) -> u8 {
 
     println!("Setting DPI to {dpi} on '{}'...", dev.name);
     match dev.set_dpi(disp, dpi) {
-        Ok(SetDpiOutcome::Confirmed { dpi }) => {
-            if persist {
-                let _ = cfg_store.set_current_dpi(dpi, true);
+        Ok(outcome @ (SetDpiOutcome::Confirmed { .. } | SetDpiOutcome::UnverifiedAck)) => {
+            if persist && let Err(error) = cfg_store.set_current_dpi(dpi, true) {
+                eprintln!("Device accepted {dpi} DPI. Saving the configuration failed. {error}");
+                return 1;
             }
-            println!("[OK] Confirmed DPI set to {dpi}");
-            0
-        }
-        Ok(SetDpiOutcome::UnverifiedAck) => {
-            if persist {
-                let _ = cfg_store.set_current_dpi(dpi, true);
+            if let SetDpiOutcome::Confirmed { dpi } = outcome {
+                println!("[OK] Confirmed DPI set to {dpi}");
+            } else {
+                println!("[OK] Sent DPI {dpi} (read-back unverified)");
             }
-            println!("[OK] Sent DPI {dpi} (read-back unverified)");
             0
         }
         Ok(SetDpiOutcome::Mismatch {

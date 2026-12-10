@@ -1,4 +1,4 @@
 # Allow unprivileged desktop session users to access Logitech HID++ hidraw devices.
-# Install to /etc/udev/rules.d/99-logitech-mxdpi.rules and run:
-#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# Keep this rule before 73-seat-late.rules so systemd applies the uaccess ACL.
+# Install in /etc/udev/rules.d/, reload the rules, and reconnect the device.
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", TAG+="uaccess"

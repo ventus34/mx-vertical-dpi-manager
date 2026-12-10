@@ -58,6 +58,18 @@ pub fn install_autostart(
     }
 }
 
+/// Apply the tray's launch-at-login preference.
+pub fn set_tray_autostart(enabled: bool) -> Result<AutostartStatus, PlatformError> {
+    if enabled {
+        return install_autostart(false, false);
+    }
+    #[cfg(target_os = "macos")]
+    macos::remove_autostart_plist(&crate::config::user_home_dir())?;
+    #[cfg(not(target_os = "macos"))]
+    uninstall_autostart(false)?;
+    Ok(autostart_status())
+}
+
 /// Uninstall user-scoped autostart entry for the current platform.
 pub fn uninstall_autostart(include_legacy: bool) -> Result<Vec<String>, PlatformError> {
     #[cfg(target_os = "macos")]

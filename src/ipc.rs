@@ -1,10 +1,9 @@
 //! Minimal local IPC (Unix domain socket on Unix, user-scoped named pipe on Windows)
 //! allowing CLI commands and the on-demand settings UI to communicate with the single running engine.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -63,23 +62,14 @@ pub enum IpcResponse {
 
 pub type OpenSettingsCallback = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
-fn read_bounded_line<R: Read>(reader: R) -> std::io::Result<Option<String>> {
-    let mut limited = BufReader::new(reader.take(MAX_IPC_LINE_BYTES));
-    let mut line = String::new();
-    let n = limited.read_line(&mut line)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if (n as u64) >= MAX_IPC_LINE_BYTES && !line.ends_with('\n') {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+fn validate_line(line: String) -> io::Result<Option<String>> {
+    if (line.len() as u64) >= MAX_IPC_LINE_BYTES && !line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
             "IPC message exceeds maximum line size",
         ));
     }
-    if line.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(line))
+    Ok((!line.trim().is_empty()).then_some(line))
 }
 
 fn sanitize_user_segment() -> String {
@@ -131,7 +121,11 @@ fn dispatch_ipc_request(
     req: IpcRequest,
     cmd_tx: &Sender<CommandRequest>,
     on_open_settings: Option<&OpenSettingsCallback>,
+    wait: Duration,
 ) -> IpcResponse {
+    if wait.is_zero() {
+        return IpcResponse::Error("IPC request timed out".into());
+    }
     if let IpcRequest::OpenSettings = req {
         return match on_open_settings {
             Some(cb) => match cb() {
@@ -169,7 +163,7 @@ fn dispatch_ipc_request(
         return IpcResponse::Error("engine worker is not accepting commands".into());
     }
 
-    match reply_rx.recv_timeout(IPC_TIMEOUT) {
+    match reply_rx.recv_timeout(wait) {
         Ok(CommandOutcome::Ack(snap)) => IpcResponse::Snapshot(Box::new(snap)),
         Ok(CommandOutcome::DpiApplied { outcome, snapshot }) => IpcResponse::DpiApplied {
             outcome,
@@ -183,12 +177,21 @@ fn dispatch_ipc_request(
 #[cfg(unix)]
 mod platform_ipc {
     use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use tracing::debug;
 
     use super::*;
+
+    fn read_bounded_line(reader: impl Read) -> io::Result<Option<String>> {
+        let mut limited = BufReader::new(reader.take(MAX_IPC_LINE_BYTES));
+        let mut line = String::new();
+        limited.read_line(&mut line)?;
+        validate_line(line)
+    }
 
     pub struct ServerGuard {
         stop: Arc<AtomicBool>,
@@ -286,7 +289,7 @@ mod platform_ipc {
 
         let resp = match read_bounded_line(&stream) {
             Ok(Some(line)) => match serde_json::from_str::<IpcRequest>(&line) {
-                Ok(req) => dispatch_ipc_request(req, cmd_tx, on_open_settings),
+                Ok(req) => dispatch_ipc_request(req, cmd_tx, on_open_settings, IPC_TIMEOUT),
                 Err(e) => IpcResponse::Error(format!("invalid IPC request: {e}")),
             },
             Ok(None) => return,
@@ -347,24 +350,20 @@ mod platform_ipc {
 
 #[cfg(windows)]
 mod platform_ipc {
-    use std::sync::atomic::AtomicUsize;
-
-    use interprocess::local_socket::prelude::*;
-    use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name};
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use tokio::runtime::{Builder, Runtime};
+    use tokio::sync::oneshot;
+    use tokio::task::{JoinSet, spawn_blocking};
+    use tokio::time::{self, Instant};
+    use tracing::debug;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
     use super::*;
 
     const MAX_CONCURRENT_IPC_HANDLERS: usize = 8;
 
-    struct ActiveHandlerGuard(Arc<AtomicUsize>);
-
-    impl Drop for ActiveHandlerGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
-    fn pipe_name(state_dir: &Path) -> Result<Name<'static>, IpcError> {
+    fn pipe_path(state_dir: &Path) -> String {
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
         let mut hash: u64 = 0xcbf29ce484222325;
         for b in state_dir.to_string_lossy().as_bytes() {
@@ -375,34 +374,65 @@ mod platform_ipc {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
             .collect();
-        let raw = format!("mxdpi-{clean_user}-{hash:08x}.sock");
-        raw.to_ns_name::<GenericNamespaced>()
-            .map_err(|e| IpcError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))
+        format!(r"\\.\pipe\mxdpi-{clean_user}-{hash:08x}.sock")
     }
 
-    fn handle_windows_stream(
-        mut stream: LocalSocketStream,
-        cmd_tx: &Sender<CommandRequest>,
-        on_open_settings: Option<&OpenSettingsCallback>,
+    fn runtime() -> io::Result<Runtime> {
+        Builder::new_current_thread().enable_all().build()
+    }
+
+    fn create_listener(path: &str, first_instance: bool) -> io::Result<NamedPipeServer> {
+        ServerOptions::new()
+            .first_pipe_instance(first_instance)
+            .in_buffer_size(MAX_IPC_LINE_BYTES as u32)
+            .out_buffer_size(MAX_IPC_LINE_BYTES as u32)
+            .create(path)
+    }
+
+    async fn read_bounded_line(reader: impl AsyncRead + Unpin) -> io::Result<Option<String>> {
+        let mut limited = BufReader::new(reader.take(MAX_IPC_LINE_BYTES));
+        let mut line = String::new();
+        limited.read_line(&mut line).await?;
+        validate_line(line)
+    }
+
+    async fn handle_stream(
+        mut stream: NamedPipeServer,
+        cmd_tx: Sender<CommandRequest>,
+        on_open_settings: Option<OpenSettingsCallback>,
+        timeout: Duration,
     ) {
-        let resp = match read_bounded_line(&stream) {
-            Ok(Some(line)) => match serde_json::from_str::<IpcRequest>(&line) {
-                Ok(req) => dispatch_ipc_request(req, cmd_tx, on_open_settings),
-                Err(e) => IpcResponse::Error(format!("invalid IPC request: {e}")),
-            },
-            Ok(None) => return,
-            Err(e) => IpcResponse::Error(format!("invalid IPC request: {e}")),
-        };
-        if let Ok(mut json) = serde_json::to_string(&resp) {
+        let deadline = Instant::now() + timeout;
+        let result = time::timeout_at(deadline, async {
+            let response = match read_bounded_line(&mut stream).await {
+                Ok(Some(line)) => match serde_json::from_str::<IpcRequest>(&line) {
+                    Ok(request) => spawn_blocking(move || {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        dispatch_ipc_request(request, &cmd_tx, on_open_settings.as_ref(), remaining)
+                    })
+                    .await
+                    .map_err(io::Error::other)?,
+                    Err(error) => IpcResponse::Error(format!("invalid IPC request: {error}")),
+                },
+                Ok(None) => return Ok(()),
+                Err(error) => IpcResponse::Error(format!("invalid IPC request: {error}")),
+            };
+            let mut json = serde_json::to_string(&response)?;
             json.push('\n');
-            let _ = stream.write_all(json.as_bytes());
-            let _ = stream.flush();
+            stream.write_all(json.as_bytes()).await?;
+
+            // Keep the response available until the client closes or the deadline expires.
+            let _ = stream.read(&mut [0]).await;
+            Ok::<(), IpcError>(())
+        })
+        .await;
+        if let Ok(Err(error)) = result {
+            debug!(%error, "Windows IPC exchange failed");
         }
     }
 
     pub struct ServerGuard {
-        stop: Arc<AtomicBool>,
-        state_dir: PathBuf,
+        stop: Option<oneshot::Sender<()>>,
         join: Option<JoinHandle<()>>,
     }
 
@@ -412,64 +442,57 @@ mod platform_ipc {
             cmd_tx: Sender<CommandRequest>,
             on_open_settings: Option<OpenSettingsCallback>,
         ) -> Result<Self, IpcError> {
-            let name = pipe_name(state_dir)?;
-            let listener = ListenerOptions::new().name(name).create_sync()?;
-            listener
-                .set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept)?;
-
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_c = stop.clone();
-            let active_handlers = Arc::new(AtomicUsize::new(0));
+            let path = pipe_path(state_dir);
+            let runtime = runtime()?;
+            let listener = {
+                let _guard = runtime.enter();
+                create_listener(&path, true)?
+            };
+            let (stop, mut shutdown) = oneshot::channel();
 
             let join = thread::Builder::new()
                 .name("mxdpi-ipc".into())
                 .spawn(move || {
-                    while !stop_c.load(Ordering::Relaxed) {
-                        match listener.accept() {
-                            Ok(stream) => {
-                                if stop_c.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                if active_handlers
-                                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                                        (n < MAX_CONCURRENT_IPC_HANDLERS).then_some(n + 1)
-                                    })
-                                    .is_err()
-                                {
-                                    warn!(
-                                        "Windows IPC concurrency limit reached; dropping connection"
-                                    );
-                                    drop(stream);
-                                    continue;
-                                }
-                                let guard = ActiveHandlerGuard(active_handlers.clone());
-                                let cmd_tx_c = cmd_tx.clone();
-                                let on_open_c = on_open_settings.clone();
-                                let _ = thread::Builder::new().name("mxdpi-ipc-req".into()).spawn(
-                                    move || {
-                                        let _guard = guard;
-                                        handle_windows_stream(
+                    runtime.block_on(async move {
+                        let mut listener = listener;
+                        let mut handlers = JoinSet::new();
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = &mut shutdown => break,
+                                _ = handlers.join_next(), if !handlers.is_empty() => {}
+                                result = listener.connect(), if handlers.len() < MAX_CONCURRENT_IPC_HANDLERS => {
+                                    // Publish a fresh pipe instance before dispatching this connection.
+                                    let next = match create_listener(&path, false) {
+                                        Ok(next) => next,
+                                        Err(error) => {
+                                            warn!(%error, "failed to create Windows IPC listener");
+                                            break;
+                                        }
+                                    };
+                                    let stream = std::mem::replace(&mut listener, next);
+                                    if let Err(error) = result {
+                                        debug!(%error, "Windows IPC accept failed");
+                                    } else {
+                                        handlers.spawn(handle_stream(
                                             stream,
-                                            &cmd_tx_c,
-                                            on_open_c.as_ref(),
-                                        );
-                                    },
-                                );
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(40));
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "Windows IPC accept error");
-                                thread::sleep(Duration::from_millis(100));
+                                            cmd_tx.clone(),
+                                            on_open_settings.clone(),
+                                            IPC_TIMEOUT,
+                                        ));
+                                    }
+                                }
                             }
                         }
-                    }
+                        drop(listener);
+                        // Let a request that triggered shutdown receive its response.
+                        while handlers.join_next().await.is_some() {}
+                    });
+                    runtime.shutdown_background();
                 })?;
 
             Ok(Self {
-                stop,
-                state_dir: state_dir.to_path_buf(),
+                stop: Some(stop),
                 join: Some(join),
             })
         }
@@ -479,10 +502,8 @@ mod platform_ipc {
         }
 
         fn stop_inner(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            // Wake nonblocking/blocking accept if needed by making a dummy connect
-            if let Ok(name) = pipe_name(&self.state_dir) {
-                let _ = LocalSocketStream::connect(name);
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
             }
             if let Some(handle) = self.join.take() {
                 let _ = handle.join();
@@ -496,32 +517,99 @@ mod platform_ipc {
         }
     }
 
-    pub fn send_request(state_dir: &Path, req: &IpcRequest) -> Result<IpcResponse, IpcError> {
-        let name = pipe_name(state_dir)?;
-        let mut stream = match LocalSocketStream::connect(name) {
-            Ok(s) => s,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                return Err(IpcError::NotRunning);
+    async fn exchange_request(path: &str, request: &IpcRequest) -> Result<IpcResponse, IpcError> {
+        let mut stream = loop {
+            match ClientOptions::new().open(path) {
+                Ok(stream) => break stream,
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return Err(IpcError::NotRunning);
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(e) => return Err(IpcError::Io(e)),
         };
-
-        let mut json = serde_json::to_string(req)?;
+        let mut json = serde_json::to_string(request)?;
         json.push('\n');
-        stream.write_all(json.as_bytes())?;
-        stream.flush()?;
+        stream.write_all(json.as_bytes()).await?;
 
-        let line = match read_bounded_line(stream) {
-            Ok(Some(l)) => l,
-            Ok(None) => return Err(IpcError::NotRunning),
-            Err(e) => return Err(IpcError::Io(e)),
-        };
+        let line = read_bounded_line(stream)
+            .await?
+            .ok_or(IpcError::NotRunning)?;
         Ok(serde_json::from_str(&line)?)
+    }
+
+    async fn request_with_timeout(
+        path: &str,
+        request: &IpcRequest,
+        timeout: Duration,
+    ) -> Result<IpcResponse, IpcError> {
+        time::timeout(timeout, exchange_request(path, request))
+            .await
+            .map_err(|_| IpcError::Timeout)?
+    }
+
+    pub fn send_request(state_dir: &Path, request: &IpcRequest) -> Result<IpcResponse, IpcError> {
+        let path = pipe_path(state_dir);
+        runtime()?.block_on(request_with_timeout(&path, request, IPC_TIMEOUT))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn test_pipe_path(case: &str) -> String {
+            pipe_path(&std::env::temp_dir().join(format!("mxdpi-{case}-{}", std::process::id())))
+        }
+
+        #[tokio::test]
+        async fn client_timeout_includes_reading_the_response() {
+            let path = test_pipe_path("response-timeout");
+            let mut listener = create_listener(&path, true).unwrap();
+            let server = tokio::spawn(async move {
+                listener.connect().await.unwrap();
+                let request = read_bounded_line(&mut listener).await.unwrap().unwrap();
+                assert!(matches!(
+                    serde_json::from_str(&request),
+                    Ok(IpcRequest::Status)
+                ));
+                // Leave the connection open until the test client reaches its deadline.
+                let _ = listener.read(&mut [0]).await;
+            });
+
+            let result =
+                request_with_timeout(&path, &IpcRequest::Status, Duration::from_secs(1)).await;
+            assert!(matches!(result, Err(IpcError::Timeout)));
+            time::timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn server_releases_a_connection_after_its_read_deadline() {
+            let path = test_pipe_path("request-timeout");
+            let listener = create_listener(&path, true).unwrap();
+            let mut client = ClientOptions::new().open(&path).unwrap();
+            listener.connect().await.unwrap();
+            client.write_all(b"\"Status\"").await.unwrap();
+            let (commands, worker) = mpsc::channel();
+
+            let handler = handle_stream(listener, commands, None, Duration::from_millis(50));
+            time::timeout(Duration::from_secs(3), handler)
+                .await
+                .unwrap();
+            assert!(matches!(
+                worker.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+        }
     }
 }
 

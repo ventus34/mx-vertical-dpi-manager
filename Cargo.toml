@@ -44,8 +44,8 @@ eframe = { version = "0.38", default-features = false, features = ["default_font
 notify-rust = { version = "4.19", default-features = false, features = ["z"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-interprocess = "2.4"
 notify-rust = { version = "4.19", default-features = false }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 windows-sys = { version = "0.101", features = ["Win32_System_Diagnostics_Debug", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.56"
 

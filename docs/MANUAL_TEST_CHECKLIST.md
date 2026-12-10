@@ -33,7 +33,7 @@ Record **Pass / Fail / Not Available**, OS version, firmware/connection type, an
    - If prompted, enable **System Settings → Privacy & Security → Input Monitoring → MX DPI Manager**.
    - Verify whether ad-hoc signed rebuilds require re-toggling TCC permission (expected limitation compared to Developer ID signing + notarization).
 2. **Linux `hidraw` / udev**:
-   - Install `packaging/linux/99-logitech-mxdpi.rules` to `/etc/udev/rules.d/` and reload udev rules.
+   - Install `packaging/linux/69-logitech-mxdpi.rules` to `/etc/udev/rules.d/`, reload udev rules, and reconnect the mouse or receiver.
    - Verify `mxdpi status` runs as an unprivileged user without `sudo`.
 3. **Device Query (`status`)**:
    - Run `mxdpi status` (and `mxdpi status --json`) across Bluetooth, USB wired, and Unifying receiver.
