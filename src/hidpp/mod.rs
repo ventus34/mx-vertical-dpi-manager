@@ -1,5 +1,8 @@
 //! HID++ 2.0 protocol core: packet codec, transport abstraction, and request/event dispatcher.
 
+pub mod device;
+pub mod discovery;
+pub mod features;
 pub mod packet;
 pub mod transport;
 

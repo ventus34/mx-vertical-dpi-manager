@@ -471,6 +471,11 @@ pub mod mock {
             }
         }
 
+        pub fn with_id(mut self, id: TransportId) -> Self {
+            self.id = id;
+            self
+        }
+
         pub fn with_serial(mut self, serial: impl Into<String>) -> Self {
             self.id.serial_number = Some(serial.into());
             self
