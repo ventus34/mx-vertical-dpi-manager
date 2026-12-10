@@ -157,7 +157,9 @@ where
     }
 
     fn emit_snapshot(&self) {
-        self.emit(EngineEvent::SnapshotChanged(Box::new(self.snapshot.clone())));
+        self.emit(EngineEvent::SnapshotChanged(Box::new(
+            self.snapshot.clone(),
+        )));
     }
 
     /// Execute one non-blocking iteration of the worker state machine.
@@ -216,9 +218,8 @@ where
                         // Flush any coalesced SetDpi? No, shutting down takes priority.
                         if let Some((_, _, replies)) = pending_set_dpi.take() {
                             for tx in replies {
-                                let _ = tx.send(CommandOutcome::Error(
-                                    "engine shutting down".into(),
-                                ));
+                                let _ =
+                                    tx.send(CommandOutcome::Error("engine shutting down".into()));
                             }
                         }
                         return false;
@@ -291,30 +292,27 @@ where
         }
     }
 
-    fn execute_command(
-        &mut self,
-        cmd: Command,
-        reply: Option<Sender<CommandOutcome>>,
-    ) -> bool {
+    fn execute_command(&mut self, cmd: Command, reply: Option<Sender<CommandOutcome>>) -> bool {
         let outcome = match cmd {
             Command::SetDpi { dpi, persist } => self.apply_manual_dpi(dpi, persist),
             Command::CyclePreset => self.cycle_preset(),
-            Command::UpdatePresets(new_presets) => match validate_and_normalize_presets(&new_presets)
-            {
-                Ok(valid) => {
-                    let mut cfg = self.snapshot.config.clone();
-                    cfg.presets = valid;
-                    match self.config_store.update_and_save(cfg.clone()) {
-                        Ok(_) => {
-                            self.snapshot.config = cfg;
-                            self.emit_snapshot();
-                            CommandOutcome::Ack(self.snapshot.clone())
+            Command::UpdatePresets(new_presets) => {
+                match validate_and_normalize_presets(&new_presets) {
+                    Ok(valid) => {
+                        let mut cfg = self.snapshot.config.clone();
+                        cfg.presets = valid;
+                        match self.config_store.update_and_save(cfg.clone()) {
+                            Ok(_) => {
+                                self.snapshot.config = cfg;
+                                self.emit_snapshot();
+                                CommandOutcome::Ack(self.snapshot.clone())
+                            }
+                            Err(e) => CommandOutcome::Error(e.to_string()),
                         }
-                        Err(e) => CommandOutcome::Error(e.to_string()),
                     }
+                    Err(e) => CommandOutcome::Error(e.to_string()),
                 }
-                Err(e) => CommandOutcome::Error(e.to_string()),
-            },
+            }
             Command::SetButtonCycle(enabled) => {
                 let mut cfg = self.snapshot.config.clone();
                 cfg.top_button_cycle = enabled;
@@ -819,7 +817,8 @@ where
     ) -> CommandOutcome {
         let Some(ref mut dev) = self.active_device else {
             // No mouse connected: persist desired DPI if requested by user so it applies on connect
-            if persist_on_success && let Err(e) = self.config_store.set_current_dpi(target_dpi, true)
+            if persist_on_success
+                && let Err(e) = self.config_store.set_current_dpi(target_dpi, true)
             {
                 return CommandOutcome::Error(e.to_string());
             }

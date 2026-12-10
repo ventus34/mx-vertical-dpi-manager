@@ -334,7 +334,8 @@ mod platform_ipc {
         ) -> Result<Self, IpcError> {
             let name = pipe_name(state_dir)?;
             let listener = ListenerOptions::new().name(name).create_sync()?;
-            listener.set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept)?;
+            listener
+                .set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept)?;
 
             let stop = Arc::new(AtomicBool::new(false));
             let stop_c = stop.clone();

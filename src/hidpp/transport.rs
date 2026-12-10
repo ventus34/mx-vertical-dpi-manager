@@ -509,7 +509,9 @@ pub mod mock {
 
         fn write(&mut self, data: &[u8]) -> Result<usize, HidppError> {
             if self.fail_output_write {
-                return Err(HidppError::TransportWrite("mock output write failed".into()));
+                return Err(HidppError::TransportWrite(
+                    "mock output write failed".into(),
+                ));
             }
             self.written_output.push(data.to_vec());
             if let Some(ref mut cb) = self.responder {

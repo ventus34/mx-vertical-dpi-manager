@@ -219,7 +219,10 @@ fn run_status(json: bool) -> u8 {
     match send_ipc_request(&state_dir, &IpcRequest::Status) {
         Ok(IpcResponse::Snapshot(snap)) => {
             if json {
-                println!("{}", serde_json::to_string_pretty(&*snap).unwrap_or_default());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&*snap).unwrap_or_default()
+                );
             } else {
                 print_snapshot_human(&snap);
             }
@@ -297,7 +300,10 @@ fn run_status(json: bool) -> u8 {
             desired_dpi: cfg_store.get().current_dpi,
             devices: out,
         };
-        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
         return if payload.devices.is_empty() { 1 } else { 0 };
     }
 
@@ -308,9 +314,7 @@ fn run_status(json: bool) -> u8 {
         println!("  1. Ensure your mouse is powered on and connected.");
         println!("  2. Quit Logi Options / Logi Options+ so it does not contend for HID++.");
         #[cfg(target_os = "macos")]
-        println!(
-            "  3. On macOS, check System Settings -> Privacy & Security -> Input Monitoring."
-        );
+        println!("  3. On macOS, check System Settings -> Privacy & Security -> Input Monitoring.");
         #[cfg(target_os = "linux")]
         println!("  3. On Linux, check udev permissions for /dev/hidraw*.");
         return 1;
@@ -699,13 +703,19 @@ fn run_diagnostics(json: bool) -> u8 {
     };
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
     } else {
         println!(
             "MX DPI Manager v{} ({}/{})",
             report.version, report.os, report.arch
         );
-        println!("Config path    : {} ({})", report.config_path, report.config_status);
+        println!(
+            "Config path    : {} ({})",
+            report.config_path, report.config_status
+        );
         if let Some(ref w) = report.config_warning {
             println!("Config warning : {w}");
         }
@@ -727,7 +737,10 @@ fn run_diagnostics(json: bool) -> u8 {
                 snap.connection_state, snap.desired_dpi, snap.dpi_sync_state
             );
         }
-        println!("Logitech HID++ candidate interfaces ({}):", report.hid_interfaces.len());
+        println!(
+            "Logitech HID++ candidate interfaces ({}):",
+            report.hid_interfaces.len()
+        );
         for iface in &report.hid_interfaces {
             println!(
                 "  - PID={} usage_page={} iface={} name={:?}",

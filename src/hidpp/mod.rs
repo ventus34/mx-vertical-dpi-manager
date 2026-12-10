@@ -69,7 +69,9 @@ pub enum HidppError {
     #[error("unsupported HID++ report ID: 0x{0:02X}")]
     UnsupportedReportId(u8),
 
-    #[error("truncated HID++ report (report 0x{report_id:02X}, got {actual} bytes, expected >= {expected})")]
+    #[error(
+        "truncated HID++ report (report 0x{report_id:02X}, got {actual} bytes, expected >= {expected})"
+    )]
     TruncatedReport {
         report_id: u8,
         actual: usize,
@@ -97,7 +99,9 @@ pub enum HidppError {
     #[error("HID transport disconnected: {0}")]
     Disconnected(String),
 
-    #[error("HID++ request timed out (dev=0x{device_index:02X}, feat=0x{feature_index:02X}, fn=0x{function_id:X})")]
+    #[error(
+        "HID++ request timed out (dev=0x{device_index:02X}, feat=0x{feature_index:02X}, fn=0x{function_id:X})"
+    )]
     Timeout {
         device_index: u8,
         feature_index: u8,

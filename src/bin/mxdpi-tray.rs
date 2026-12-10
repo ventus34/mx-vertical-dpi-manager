@@ -13,7 +13,10 @@ fn main() -> ExitCode {
         .try_init();
 
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--settings-window" || a == "settings-window") {
+    if args
+        .iter()
+        .any(|a| a == "--settings-window" || a == "settings-window")
+    {
         #[cfg(feature = "settings-ui")]
         {
             let code = mx_dpi_manager::ui::settings::run_settings_window();

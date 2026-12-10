@@ -122,7 +122,8 @@ impl SettingsApp {
 
     fn send_command(&mut self, req: IpcRequest) {
         match send_ipc_request(&self.state_dir, &req) {
-            Ok(IpcResponse::Snapshot(snap)) | Ok(IpcResponse::DpiApplied { snapshot: snap, .. }) => {
+            Ok(IpcResponse::Snapshot(snap))
+            | Ok(IpcResponse::DpiApplied { snapshot: snap, .. }) => {
                 let mut guard = self.shared.lock().unwrap();
                 guard.snapshot = Some(*snap);
                 guard.ipc_error = None;
@@ -425,7 +426,13 @@ pub fn run_settings_window() -> i32 {
     match eframe::run_native(
         "MX DPI Manager — Settings",
         options,
-        Box::new(move |cc| Ok(Box::new(SettingsApp::new(dir_c, shared_c, cc.egui_ctx.clone())))),
+        Box::new(move |cc| {
+            Ok(Box::new(SettingsApp::new(
+                dir_c,
+                shared_c,
+                cc.egui_ctx.clone(),
+            )))
+        }),
     ) {
         Ok(()) => 0,
         Err(e) => {

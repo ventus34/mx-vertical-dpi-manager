@@ -14,7 +14,9 @@ use crate::hidpp::features::resolve_feature_index;
 use crate::hidpp::packet::{
     FEATURE_BATTERY_STATUS, FEATURE_REPROG_CONTROLS_V4, FEATURE_UNIFIED_BATTERY,
 };
-use crate::hidpp::transport::{Clock, HidTransport, TransportDispatcher, TransportId, UnsolicitedEvent};
+use crate::hidpp::transport::{
+    Clock, HidTransport, TransportDispatcher, TransportId, UnsolicitedEvent,
+};
 
 /// How a logical HID++ device is connected to the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +144,13 @@ impl LogicalDevice {
 
         let mut updated = Vec::new();
         for cid in candidates {
-            controls::set_cid_divert(disp, self.device_index, &mut self.feature_cache, cid, divert)?;
+            controls::set_cid_divert(
+                disp,
+                self.device_index,
+                &mut self.feature_cache,
+                cid,
+                divert,
+            )?;
             if divert {
                 updated.push(cid);
             }
@@ -161,7 +169,13 @@ impl LogicalDevice {
         cid: u16,
         divert: bool,
     ) -> Result<(), HidppError> {
-        controls::set_cid_divert(disp, self.device_index, &mut self.feature_cache, cid, divert)
+        controls::set_cid_divert(
+            disp,
+            self.device_index,
+            &mut self.feature_cache,
+            cid,
+            divert,
+        )
     }
 
     /// Best-effort release of any currently diverted CIDs on shutdown or handoff.
@@ -171,7 +185,13 @@ impl LogicalDevice {
     ) {
         let cids: Vec<u16> = std::mem::take(&mut self.diverted_cids);
         for cid in cids {
-            let _ = controls::set_cid_divert(disp, self.device_index, &mut self.feature_cache, cid, false);
+            let _ = controls::set_cid_divert(
+                disp,
+                self.device_index,
+                &mut self.feature_cache,
+                cid,
+                false,
+            );
         }
         self.button_tracker.reset();
     }
@@ -209,7 +229,8 @@ impl LogicalDevice {
         if let Some(&unified_idx) = self.feature_cache.get(&FEATURE_UNIFIED_BATTERY)
             && unified_idx != 0
             && evt.feature_index == unified_idx
-            && let Some(info) = battery::decode_battery_notification(true, evt.event_id, evt.as_slice())
+            && let Some(info) =
+                battery::decode_battery_notification(true, evt.event_id, evt.as_slice())
         {
             return Some(DeviceEvent::BatteryUpdated(info));
         }
@@ -217,7 +238,8 @@ impl LogicalDevice {
         if let Some(&bat_idx) = self.feature_cache.get(&FEATURE_BATTERY_STATUS)
             && bat_idx != 0
             && evt.feature_index == bat_idx
-            && let Some(info) = battery::decode_battery_notification(false, evt.event_id, evt.as_slice())
+            && let Some(info) =
+                battery::decode_battery_notification(false, evt.event_id, evt.as_slice())
         {
             return Some(DeviceEvent::BatteryUpdated(info));
         }

@@ -44,13 +44,8 @@ pub fn discover_controls<T: HidTransport, C: Clock>(
         return Ok(Vec::new());
     };
 
-    let count_resp = dispatcher.send_request(
-        device_index,
-        feat_idx,
-        0x00,
-        &[],
-        DEFAULT_REQUEST_TIMEOUT,
-    )?;
+    let count_resp =
+        dispatcher.send_request(device_index, feat_idx, 0x00, &[], DEFAULT_REQUEST_TIMEOUT)?;
     if count_resp.param_len == 0 {
         return Ok(Vec::new());
     }

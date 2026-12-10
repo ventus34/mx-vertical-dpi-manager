@@ -172,26 +172,16 @@ pub fn read_battery<T: HidTransport, C: Clock>(
     if let Some(feat_idx) =
         resolve_feature_index(dispatcher, device_index, cache, FEATURE_UNIFIED_BATTERY)?
     {
-        let resp = dispatcher.send_request(
-            device_index,
-            feat_idx,
-            0x01,
-            &[],
-            DEFAULT_REQUEST_TIMEOUT,
-        )?;
+        let resp =
+            dispatcher.send_request(device_index, feat_idx, 0x01, &[], DEFAULT_REQUEST_TIMEOUT)?;
         return parse_unified_battery(resp.as_slice()).map(Some);
     }
 
     if let Some(feat_idx) =
         resolve_feature_index(dispatcher, device_index, cache, FEATURE_BATTERY_STATUS)?
     {
-        let resp = dispatcher.send_request(
-            device_index,
-            feat_idx,
-            0x00,
-            &[],
-            DEFAULT_REQUEST_TIMEOUT,
-        )?;
+        let resp =
+            dispatcher.send_request(device_index, feat_idx, 0x00, &[], DEFAULT_REQUEST_TIMEOUT)?;
         return parse_battery_status(resp.as_slice()).map(Some);
     }
 

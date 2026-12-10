@@ -113,44 +113,47 @@ impl TrayApplication {
         let menu = Menu::new();
         self.menu_actions.clear();
 
-        let (header_label, subtitle_label) = match (&self.snapshot.connection_state, &self.snapshot.device)
-        {
-            (ConnectionState::Connected, Some(dev)) => {
-                let bat = dev
-                    .battery
-                    .as_ref()
-                    .map(|b| format!("{} · ", b.display_summary()))
-                    .unwrap_or_default();
-                let sync_note = match &self.snapshot.dpi_sync_state {
-                    DpiSyncState::Mismatch {
-                        requested,
-                        observed,
-                    } => format!(" · mismatch ({observed} vs {requested})"),
-                    DpiSyncState::UnverifiedAck => " · unverified".to_string(),
-                    DpiSyncState::Error(e) => format!(" · error: {e}"),
-                    _ => String::new(),
-                };
-                (
-                    dev.name.clone(),
-                    format!("{bat}{}{sync_note}", dev.connection),
-                )
-            }
-            (ConnectionState::Discovering, _) => (
-                "MX DPI Manager".to_string(),
-                "Scanning for Logitech devices…".to_string(),
-            ),
-            (ConnectionState::Connecting, _) => {
-                ("MX DPI Manager".to_string(), "Connecting…".to_string())
-            }
-            (ConnectionState::Reconnecting, _) => (
-                "MX DPI Manager".to_string(),
-                format!("Reconnecting (attempt {})…", self.snapshot.reconnect_attempt),
-            ),
-            _ => (
-                "MX DPI Manager".to_string(),
-                "No supported mouse connected".to_string(),
-            ),
-        };
+        let (header_label, subtitle_label) =
+            match (&self.snapshot.connection_state, &self.snapshot.device) {
+                (ConnectionState::Connected, Some(dev)) => {
+                    let bat = dev
+                        .battery
+                        .as_ref()
+                        .map(|b| format!("{} · ", b.display_summary()))
+                        .unwrap_or_default();
+                    let sync_note = match &self.snapshot.dpi_sync_state {
+                        DpiSyncState::Mismatch {
+                            requested,
+                            observed,
+                        } => format!(" · mismatch ({observed} vs {requested})"),
+                        DpiSyncState::UnverifiedAck => " · unverified".to_string(),
+                        DpiSyncState::Error(e) => format!(" · error: {e}"),
+                        _ => String::new(),
+                    };
+                    (
+                        dev.name.clone(),
+                        format!("{bat}{}{sync_note}", dev.connection),
+                    )
+                }
+                (ConnectionState::Discovering, _) => (
+                    "MX DPI Manager".to_string(),
+                    "Scanning for Logitech devices…".to_string(),
+                ),
+                (ConnectionState::Connecting, _) => {
+                    ("MX DPI Manager".to_string(), "Connecting…".to_string())
+                }
+                (ConnectionState::Reconnecting, _) => (
+                    "MX DPI Manager".to_string(),
+                    format!(
+                        "Reconnecting (attempt {})…",
+                        self.snapshot.reconnect_attempt
+                    ),
+                ),
+                _ => (
+                    "MX DPI Manager".to_string(),
+                    "No supported mouse connected".to_string(),
+                ),
+            };
 
         let header = MenuItem::new(header_label, false, None);
         let subtitle = MenuItem::new(subtitle_label, false, None);

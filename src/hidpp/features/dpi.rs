@@ -46,10 +46,7 @@ impl DpiCapabilities {
     }
 
     pub fn nearest(&self, dpi: u16) -> Option<u16> {
-        self.values
-            .iter()
-            .copied()
-            .min_by_key(|&v| v.abs_diff(dpi))
+        self.values.iter().copied().min_by_key(|&v| v.abs_diff(dpi))
     }
 }
 
@@ -167,12 +164,17 @@ fn resolve_dpi_feature<T: HidTransport, C: Clock>(
     device_index: u8,
     cache: &mut HashMap<u16, u8>,
 ) -> Result<Option<DpiFeatureKind>, HidppError> {
-    if let Some(idx) = resolve_feature_index(dispatcher, device_index, cache, FEATURE_ADJUSTABLE_DPI)? {
+    if let Some(idx) =
+        resolve_feature_index(dispatcher, device_index, cache, FEATURE_ADJUSTABLE_DPI)?
+    {
         return Ok(Some(DpiFeatureKind::Standard(idx)));
     }
-    if let Some(idx) =
-        resolve_feature_index(dispatcher, device_index, cache, FEATURE_EXTENDED_ADJUSTABLE_DPI)?
-    {
+    if let Some(idx) = resolve_feature_index(
+        dispatcher,
+        device_index,
+        cache,
+        FEATURE_EXTENDED_ADJUSTABLE_DPI,
+    )? {
         return Ok(Some(DpiFeatureKind::Extended(idx)));
     }
     Ok(None)

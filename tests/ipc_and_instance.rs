@@ -33,11 +33,7 @@ impl TempDir {
         } else {
             std::env::temp_dir()
         };
-        let dir = base.join(format!(
-            "mxdpi_ipc_{name}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
+        let dir = base.join(format!("mxdpi_ipc_{name}_{}_{}", std::process::id(), nanos));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -132,7 +128,13 @@ impl TransportEnumerator<MockTransport> for SingleMockEnumerator {
                     }
                 }
                 0x03 => {
-                    reads.push_back(Ok(reply(dev_idx, 0x03, fn_id, sw_id, &[80, 0x04, 0x00, 0x00])));
+                    reads.push_back(Ok(reply(
+                        dev_idx,
+                        0x03,
+                        fn_id,
+                        sw_id,
+                        &[80, 0x04, 0x00, 0x00],
+                    )));
                 }
                 0x04 => match fn_id {
                     0x01 => reads.push_back(Ok(reply(

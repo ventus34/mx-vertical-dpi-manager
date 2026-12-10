@@ -108,7 +108,13 @@ fn make_mouse_transport(
                 }
             }
             0x03 => {
-                reads.push_back(Ok(reply(dev_idx, 0x03, fn_id, sw_id, &[90, 0x08, 0x00, 0x00])));
+                reads.push_back(Ok(reply(
+                    dev_idx,
+                    0x03,
+                    fn_id,
+                    sw_id,
+                    &[90, 0x08, 0x00, 0x00],
+                )));
             }
             0x04 => match fn_id {
                 0x01 => {
@@ -198,13 +204,19 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
 
     // 1. Start with NO devices connected -> starts cleanly in Disconnected/Reconnecting
     assert!(worker.step_nonblocking());
-    assert_eq!(worker.snapshot().connection_state, ConnectionState::Disconnected);
+    assert_eq!(
+        worker.snapshot().connection_state,
+        ConnectionState::Disconnected
+    );
     assert!(worker.snapshot().device.is_none());
 
     // Advance past 1s backoff -> second attempt transitions to Reconnecting
     clock.advance(Duration::from_secs(2));
     assert!(worker.step_nonblocking());
-    assert_eq!(worker.snapshot().connection_state, ConnectionState::Reconnecting);
+    assert_eq!(
+        worker.snapshot().connection_state,
+        ConnectionState::Reconnecting
+    );
 
     // 2. Now connect an MX Vertical at 1000 DPI (desired is 1400)
     let id = TransportId {
@@ -240,18 +252,28 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
     );
 
     assert!(worker.step_nonblocking());
-    assert_eq!(worker.snapshot().connection_state, ConnectionState::Disconnected);
+    assert_eq!(
+        worker.snapshot().connection_state,
+        ConnectionState::Disconnected
+    );
 
     let id_c = id.clone();
     let clk_c = clock.clone();
     let hw_c = hw.clone();
     shared_enum.register(id.clone(), move || {
-        Ok(make_mouse_transport(id_c.clone(), clk_c.clone(), hw_c.clone()))
+        Ok(make_mouse_transport(
+            id_c.clone(),
+            clk_c.clone(),
+            hw_c.clone(),
+        ))
     });
 
     clock.advance(Duration::from_secs(2));
     assert!(worker.step_nonblocking());
-    assert_eq!(worker.snapshot().connection_state, ConnectionState::Connected);
+    assert_eq!(
+        worker.snapshot().connection_state,
+        ConnectionState::Connected
+    );
     assert_eq!(worker.snapshot().desired_dpi, 1400);
     assert_eq!(worker.snapshot().dpi_sync_state, DpiSyncState::Confirmed);
     assert_eq!(hw.lock().unwrap().current_dpi, 1400);
@@ -272,7 +294,10 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
 
     while let Ok(evt) = evt_rx.try_recv() {
         if let EngineEvent::DpiChanged { notify_user, .. } = evt {
-            assert!(!notify_user, "wake/reset reconciliation must not notify user");
+            assert!(
+                !notify_user,
+                "wake/reset reconciliation must not notify user"
+            );
         }
     }
 
@@ -297,7 +322,8 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
             &[0x00, 0xFD, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         )));
         // Release all
-        s.pending_events.push_back(Ok(reply(0xFF, 0x05, 0x00, 0x00, &[0u8; 8])));
+        s.pending_events
+            .push_back(Ok(reply(0xFF, 0x05, 0x00, 0x00, &[0u8; 8])));
     }
     // Trigger poll via Refresh or reconcile tick so responder pushes pending_events onto mock read queue
     let (ack_tx, ack_rx) = mpsc::channel();
@@ -363,7 +389,10 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
         }
         other => panic!("unexpected outcome: {other:?}"),
     }
-    assert_eq!(ConfigStore::open_at(cfg_path.clone()).get().current_dpi, 1800);
+    assert_eq!(
+        ConfigStore::open_at(cfg_path.clone()).get().current_dpi,
+        1800
+    );
     hw.lock().unwrap().reject_dpi = None;
 
     // Restore desired_dpi back to 1800 cleanly
@@ -413,12 +442,18 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
         .unwrap();
     assert!(worker.step_nonblocking()); // queues disconnect error on mock transport, poll hits disconnect
     let _ = r_rx.recv();
-    assert_eq!(worker.snapshot().connection_state, ConnectionState::Reconnecting);
+    assert_eq!(
+        worker.snapshot().connection_state,
+        ConnectionState::Reconnecting
+    );
 
     hw.lock().unwrap().current_dpi = 1000; // mouse power-cycled while disconnected
     clock.advance(Duration::from_secs(2));
     assert!(worker.step_nonblocking());
-    assert_eq!(worker.snapshot().connection_state, ConnectionState::Connected);
+    assert_eq!(
+        worker.snapshot().connection_state,
+        ConnectionState::Connected
+    );
     assert_eq!(hw.lock().unwrap().current_dpi, 1600);
 
     // 8. Clean Shutdown releases button diversion (`0x02`)
@@ -447,7 +482,10 @@ impl SharedEnumerator {
     where
         F: FnMut() -> Result<MockTransport, HidppError> + Send + 'static,
     {
-        self.factories.lock().unwrap().insert(id.clone(), Box::new(factory));
+        self.factories
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Box::new(factory));
         let _ = &self.inner;
     }
 }

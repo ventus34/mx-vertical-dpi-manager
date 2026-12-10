@@ -15,19 +15,15 @@ pub fn read_device_name<T: HidTransport, C: Clock>(
     device_index: u8,
     cache: &mut HashMap<u16, u8>,
 ) -> Result<Option<String>, HidppError> {
-    let Some(feat_idx) = resolve_feature_index(dispatcher, device_index, cache, FEATURE_DEVICE_NAME)?
+    let Some(feat_idx) =
+        resolve_feature_index(dispatcher, device_index, cache, FEATURE_DEVICE_NAME)?
     else {
         return Ok(None);
     };
 
     // Function 0: getNameCount
-    let count_resp = dispatcher.send_request(
-        device_index,
-        feat_idx,
-        0x00,
-        &[],
-        DEFAULT_REQUEST_TIMEOUT,
-    )?;
+    let count_resp =
+        dispatcher.send_request(device_index, feat_idx, 0x00, &[], DEFAULT_REQUEST_TIMEOUT)?;
     if count_resp.param_len == 0 {
         return Ok(None);
     }

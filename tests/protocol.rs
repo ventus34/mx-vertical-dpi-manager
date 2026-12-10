@@ -38,7 +38,10 @@ fn report_encode_and_parse_validation() {
     ));
 
     // Empty, truncated short/long, unknown report ID, and oversize buffer
-    assert!(matches!(HidppReport::parse(&[]), Err(HidppError::EmptyReport)));
+    assert!(matches!(
+        HidppReport::parse(&[]),
+        Err(HidppError::EmptyReport)
+    ));
     assert!(matches!(
         HidppReport::parse(&[0x99, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]),
         Err(HidppError::UnsupportedReportId(0x99))
@@ -61,7 +64,10 @@ fn report_encode_and_parse_validation() {
     ));
     assert!(matches!(
         HidppReport::parse(&[REPORT_LONG; 65]),
-        Err(HidppError::OversizeReport { actual: 65, max: 64 })
+        Err(HidppError::OversizeReport {
+            actual: 65,
+            max: 64
+        })
     ));
 
     // Valid short report (7 bytes) decodes notification when sw_id == 0
@@ -105,7 +111,13 @@ fn root_feature_discovery_packet_layout() {
     let mut disp = TransportDispatcher::with_clock(mock, clock);
     let params = FEATURE_ADJUSTABLE_DPI.to_be_bytes();
     let resp = disp
-        .send_request(0x01, FEATURE_ROOT as u8, 0x00, &params, Duration::from_millis(400))
+        .send_request(
+            0x01,
+            FEATURE_ROOT as u8,
+            0x00,
+            &params,
+            Duration::from_millis(400),
+        )
         .unwrap();
     assert_eq!(resp.params[0], 0x07);
 }
@@ -120,7 +132,13 @@ fn set_dpi_and_button_divert_encoding() {
         let feat = req[2];
         if feat == 0x07 && fn_id == 0x03 {
             // Echo applied DPI
-            reads.push_back(Ok(make_long_reply(0x01, 0x07, 0x03, sw_id, &[0x00, req[5], req[6]])));
+            reads.push_back(Ok(make_long_reply(
+                0x01,
+                0x07,
+                0x03,
+                sw_id,
+                &[0x00, req[5], req[6]],
+            )));
         } else if feat == 0x0A && fn_id == 0x03 {
             reads.push_back(Ok(make_long_reply(0x01, 0x0A, 0x03, sw_id, &req[4..9])));
         }
@@ -163,7 +181,10 @@ fn set_dpi_and_button_divert_encoding() {
     let last_divert = disp.transport().written_output.last().unwrap();
     assert_eq!(last_divert[2], 0x0A);
     assert_eq!(last_divert[3] >> 4, 0x03);
-    assert_eq!(u16::from_be_bytes([last_divert[4], last_divert[5]]), CID_TOP_BUTTON_DPI);
+    assert_eq!(
+        u16::from_be_bytes([last_divert[4], last_divert[5]]),
+        CID_TOP_BUTTON_DPI
+    );
     assert_eq!(last_divert[6], 0x03);
     assert_eq!(&last_divert[7..9], &[0x00, 0x00]);
     assert_ne!(FEATURE_REPROG_CONTROLS_V4, 0);
@@ -246,7 +267,13 @@ fn correlates_hidpp20_and_hidpp10_errors() {
 
     let mut disp = TransportDispatcher::with_clock(mock, clock);
     let err = disp
-        .send_request(0xFF, 0x07, 0x03, &[0x00, 0x00, 0x01], Duration::from_millis(200))
+        .send_request(
+            0xFF,
+            0x07,
+            0x03,
+            &[0x00, 0x00, 0x01],
+            Duration::from_millis(200),
+        )
         .unwrap_err();
     assert!(matches!(
         err,
