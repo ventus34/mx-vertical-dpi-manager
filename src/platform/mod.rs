@@ -7,6 +7,7 @@ use thiserror::Error;
 
 pub mod linux;
 pub mod macos;
+pub mod notify;
 pub mod windows;
 
 #[derive(Debug, Error)]
