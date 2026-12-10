@@ -348,8 +348,6 @@ mod platform_ipc {
                     while !stop_c.load(Ordering::Relaxed) {
                         match listener.accept() {
                             Ok(mut stream) => {
-                                let _ = stream.set_recv_timeout(Some(IPC_TIMEOUT));
-                                let _ = stream.set_send_timeout(Some(IPC_TIMEOUT));
                                 let mut reader = BufReader::new(&stream);
                                 let mut line = String::new();
                                 if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
@@ -366,6 +364,7 @@ mod platform_ipc {
                                     if let Ok(mut json) = serde_json::to_string(&resp) {
                                         json.push('\n');
                                         let _ = stream.write_all(json.as_bytes());
+                                        let _ = stream.flush();
                                     }
                                 }
                             }
@@ -423,9 +422,6 @@ mod platform_ipc {
             }
             Err(e) => return Err(IpcError::Io(e)),
         };
-
-        stream.set_recv_timeout(Some(IPC_TIMEOUT))?;
-        stream.set_send_timeout(Some(IPC_TIMEOUT))?;
 
         let mut json = serde_json::to_string(req)?;
         json.push('\n');
