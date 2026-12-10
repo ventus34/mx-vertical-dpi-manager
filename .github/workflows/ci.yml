@@ -3,8 +3,10 @@ name: CI
 on:
   push:
     branches: [main, rust-migration]
+    tags: ['v*']
   pull_request:
     branches: [main, rust-migration]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,12 +44,14 @@ jobs:
         with:
           components: clippy
 
+      - uses: Swatinem/rust-cache@v2
+
       - name: Install Linux system dependencies
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libudev-dev libusb-1.0-0-dev libxkbcommon-dev libwayland-dev libgl-dev
+            pkg-config libudev-dev libusb-1.0-0-dev libxkbcommon-dev libwayland-dev libgl-dev libegl-dev
 
       - name: Clippy (default features)
         run: cargo clippy --all-targets -- -D warnings
@@ -61,15 +65,21 @@ jobs:
       - name: Test (headless)
         run: cargo test --no-default-features
 
-      - name: Build release binaries
+      - name: Build headless release binary
+        run: cargo build --release --no-default-features
+
+      - name: Stage headless Linux binary
+        if: matrix.os == 'ubuntu-latest'
         run: |
-          cargo build --release
-          cargo build --release --no-default-features
+          mkdir -p dist/${{ matrix.artifact }}
+          cp target/release/mxdpi dist/${{ matrix.artifact }}/mxdpi-headless
+
+      - name: Build full release binaries
+        run: cargo build --release
 
       - name: Package Linux artifacts
         if: matrix.os == 'ubuntu-latest'
         run: |
-          mkdir -p dist/${{ matrix.artifact }}
           cp target/release/mxdpi dist/${{ matrix.artifact }}/mxdpi
           cp packaging/linux/99-logitech-mxdpi.rules dist/${{ matrix.artifact }}/
           cp README.md dist/${{ matrix.artifact }}/

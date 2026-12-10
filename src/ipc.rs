@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::controller::commands::{Command, CommandOutcome, CommandRequest};
 use crate::controller::state::EngineSnapshot;
@@ -144,6 +144,8 @@ mod platform_ipc {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
+
+    use tracing::debug;
 
     use super::*;
 
@@ -300,7 +302,7 @@ mod platform_ipc {
 #[cfg(windows)]
 mod platform_ipc {
     use interprocess::local_socket::prelude::*;
-    use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name, ToNsName};
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name};
 
     use super::*;
 
@@ -346,7 +348,9 @@ mod platform_ipc {
                     while !stop_c.load(Ordering::Relaxed) {
                         match listener.accept() {
                             Ok(mut stream) => {
-                                let mut reader = BufReader::new(&mut stream);
+                                let _ = stream.set_recv_timeout(Some(IPC_TIMEOUT));
+                                let _ = stream.set_send_timeout(Some(IPC_TIMEOUT));
+                                let mut reader = BufReader::new(&stream);
                                 let mut line = String::new();
                                 if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
                                     let resp = match serde_json::from_str::<IpcRequest>(&line) {
@@ -419,6 +423,9 @@ mod platform_ipc {
             }
             Err(e) => return Err(IpcError::Io(e)),
         };
+
+        stream.set_recv_timeout(Some(IPC_TIMEOUT))?;
+        stream.set_send_timeout(Some(IPC_TIMEOUT))?;
 
         let mut json = serde_json::to_string(req)?;
         json.push('\n');

@@ -153,9 +153,10 @@ Measured on **macOS (`Darwin 27.0.0`, `aarch64`)** using release binaries (`lto 
 
 | Target / Scenario | Windows | macOS | Linux |
 |---|---|---|---|
-| MX Vertical (Bluetooth / USB wired / Unifying) | Not tested yet | Not tested yet | Not tested yet |
+| MX Vertical — Unifying Receiver (`0xC52B`) | Not tested yet | Verified (`MX Vertical Advanced Ergonomic Mouse`, arm64) | Not tested yet |
+| MX Vertical — Bluetooth / USB-C wired | Not tested yet | Not tested yet | Not tested yet |
 | Logi Bolt MX-series mouse | Not tested yet | Not tested yet | Not tested yet |
-| Sleep/wake, button cycling, battery & clean quit | Not tested yet | Not tested yet | Not tested yet |
+| Sleep/wake, button cycling, battery & clean quit | Not tested yet | Battery (`50% Discharging`) & DPI (`1000`) verified; sleep/wake & cycling checklist pending | Not tested yet |
 
 Run through [docs/MANUAL_TEST_CHECKLIST.md](docs/MANUAL_TEST_CHECKLIST.md) when physical devices are connected on each target OS.
 
