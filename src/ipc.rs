@@ -1,7 +1,7 @@
 //! Minimal local IPC (Unix domain socket on Unix, user-scoped named pipe on Windows)
 //! allowing CLI commands and the on-demand settings UI to communicate with the single running engine.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,8 @@ use crate::controller::commands::{Command, CommandOutcome, CommandRequest};
 use crate::controller::state::EngineSnapshot;
 use crate::hidpp::features::dpi::SetDpiOutcome;
 
-const IPC_TIMEOUT: Duration = Duration::from_secs(2);
+const IPC_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_IPC_LINE_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -62,28 +63,68 @@ pub enum IpcResponse {
 
 pub type OpenSettingsCallback = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
+fn read_bounded_line<R: Read>(reader: R) -> std::io::Result<Option<String>> {
+    let mut limited = BufReader::new(reader.take(MAX_IPC_LINE_BYTES));
+    let mut line = String::new();
+    let n = limited.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if (n as u64) >= MAX_IPC_LINE_BYTES && !line.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "IPC message exceeds maximum line size",
+        ));
+    }
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(line))
+}
+
+fn sanitize_user_segment() -> String {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "user".into());
+    let clean: String = user
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if clean.is_empty() {
+        "user".to_string()
+    } else {
+        clean
+    }
+}
+
 /// Compute the local socket path on Unix, keeping length safely within `sun_path` limits.
 pub fn unix_socket_path(state_dir: &Path) -> PathBuf {
-    let candidate = if std::env::var_os("MXDPI_STATE_DIR").is_none()
-        && let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
-        && !runtime_dir.is_empty()
-    {
-        PathBuf::from(runtime_dir).join("mxdpi.sock")
-    } else {
-        state_dir.join("mxdpi.sock")
-    };
+    let candidate = state_dir.join("mxdpi.sock");
 
     // Unix `sockaddr_un.sun_path` is 104 bytes on macOS / 108 on Linux.
     if candidate.as_os_str().len() <= 96 {
-        candidate
-    } else {
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for b in state_dir.to_string_lossy().as_bytes() {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        PathBuf::from("/tmp").join(format!("mxdpi-{hash:016x}.sock"))
+        return candidate;
     }
+
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in state_dir.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+
+    let sock_name = format!("mxdpi-{hash:016x}.sock");
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+    {
+        let xdg_candidate = PathBuf::from(runtime_dir).join(&sock_name);
+        if xdg_candidate.as_os_str().len() <= 96 {
+            return xdg_candidate;
+        }
+    }
+
+    PathBuf::from("/tmp")
+        .join(format!("mxdpi-{}", sanitize_user_segment()))
+        .join(sock_name)
 }
 
 fn dispatch_ipc_request(
@@ -166,6 +207,14 @@ mod platform_ipc {
                 && !parent.as_os_str().is_empty()
             {
                 fs::create_dir_all(parent)?;
+                if parent.parent() == Some(Path::new("/tmp"))
+                    && parent
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("mxdpi-"))
+                {
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
             }
             if socket_path.exists() {
                 let _ = fs::remove_file(&socket_path);
@@ -231,17 +280,16 @@ mod platform_ipc {
         cmd_tx: &Sender<CommandRequest>,
         on_open_settings: Option<&OpenSettingsCallback>,
     ) {
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(IPC_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IPC_TIMEOUT));
 
-        let mut reader = BufReader::new(&stream);
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-            return;
-        }
-
-        let resp = match serde_json::from_str::<IpcRequest>(&line) {
-            Ok(req) => dispatch_ipc_request(req, cmd_tx, on_open_settings),
+        let resp = match read_bounded_line(&stream) {
+            Ok(Some(line)) => match serde_json::from_str::<IpcRequest>(&line) {
+                Ok(req) => dispatch_ipc_request(req, cmd_tx, on_open_settings),
+                Err(e) => IpcResponse::Error(format!("invalid IPC request: {e}")),
+            },
+            Ok(None) => return,
             Err(e) => IpcResponse::Error(format!("invalid IPC request: {e}")),
         };
 
@@ -280,31 +328,41 @@ mod platform_ipc {
         stream.write_all(json.as_bytes())?;
         stream.flush()?;
 
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| {
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) {
-                IpcError::Timeout
-            } else {
-                IpcError::Io(e)
+        let line = match read_bounded_line(stream) {
+            Ok(Some(l)) => l,
+            Ok(None) => return Err(IpcError::NotRunning),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(IpcError::Timeout);
             }
-        })?;
-        if n == 0 {
-            return Err(IpcError::NotRunning);
-        }
+            Err(e) => return Err(IpcError::Io(e)),
+        };
         Ok(serde_json::from_str(&line)?)
     }
 }
 
 #[cfg(windows)]
 mod platform_ipc {
+    use std::sync::atomic::AtomicUsize;
+
     use interprocess::local_socket::prelude::*;
     use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name};
 
     use super::*;
+
+    const MAX_CONCURRENT_IPC_HANDLERS: usize = 8;
+
+    struct ActiveHandlerGuard(Arc<AtomicUsize>);
+
+    impl Drop for ActiveHandlerGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 
     fn pipe_name(state_dir: &Path) -> Result<Name<'static>, IpcError> {
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
@@ -320,6 +378,26 @@ mod platform_ipc {
         let raw = format!("mxdpi-{clean_user}-{hash:08x}.sock");
         raw.to_ns_name::<GenericNamespaced>()
             .map_err(|e| IpcError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))
+    }
+
+    fn handle_windows_stream(
+        mut stream: LocalSocketStream,
+        cmd_tx: &Sender<CommandRequest>,
+        on_open_settings: Option<&OpenSettingsCallback>,
+    ) {
+        let resp = match read_bounded_line(&stream) {
+            Ok(Some(line)) => match serde_json::from_str::<IpcRequest>(&line) {
+                Ok(req) => dispatch_ipc_request(req, cmd_tx, on_open_settings),
+                Err(e) => IpcResponse::Error(format!("invalid IPC request: {e}")),
+            },
+            Ok(None) => return,
+            Err(e) => IpcResponse::Error(format!("invalid IPC request: {e}")),
+        };
+        if let Ok(mut json) = serde_json::to_string(&resp) {
+            json.push('\n');
+            let _ = stream.write_all(json.as_bytes());
+            let _ = stream.flush();
+        }
     }
 
     pub struct ServerGuard {
@@ -341,32 +419,42 @@ mod platform_ipc {
 
             let stop = Arc::new(AtomicBool::new(false));
             let stop_c = stop.clone();
+            let active_handlers = Arc::new(AtomicUsize::new(0));
 
             let join = thread::Builder::new()
                 .name("mxdpi-ipc".into())
                 .spawn(move || {
                     while !stop_c.load(Ordering::Relaxed) {
                         match listener.accept() {
-                            Ok(mut stream) => {
-                                let mut reader = BufReader::new(&stream);
-                                let mut line = String::new();
-                                if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
-                                    let resp = match serde_json::from_str::<IpcRequest>(&line) {
-                                        Ok(req) => dispatch_ipc_request(
-                                            req,
-                                            &cmd_tx,
-                                            on_open_settings.as_ref(),
-                                        ),
-                                        Err(e) => {
-                                            IpcResponse::Error(format!("invalid IPC request: {e}"))
-                                        }
-                                    };
-                                    if let Ok(mut json) = serde_json::to_string(&resp) {
-                                        json.push('\n');
-                                        let _ = stream.write_all(json.as_bytes());
-                                        let _ = stream.flush();
-                                    }
+                            Ok(stream) => {
+                                if stop_c.load(Ordering::Relaxed) {
+                                    break;
                                 }
+                                if active_handlers
+                                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                        (n < MAX_CONCURRENT_IPC_HANDLERS).then_some(n + 1)
+                                    })
+                                    .is_err()
+                                {
+                                    warn!(
+                                        "Windows IPC concurrency limit reached; dropping connection"
+                                    );
+                                    drop(stream);
+                                    continue;
+                                }
+                                let guard = ActiveHandlerGuard(active_handlers.clone());
+                                let cmd_tx_c = cmd_tx.clone();
+                                let on_open_c = on_open_settings.clone();
+                                let _ = thread::Builder::new().name("mxdpi-ipc-req".into()).spawn(
+                                    move || {
+                                        let _guard = guard;
+                                        handle_windows_stream(
+                                            stream,
+                                            &cmd_tx_c,
+                                            on_open_c.as_ref(),
+                                        );
+                                    },
+                                );
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                 thread::sleep(Duration::from_millis(40));
@@ -428,12 +516,11 @@ mod platform_ipc {
         stream.write_all(json.as_bytes())?;
         stream.flush()?;
 
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Err(IpcError::NotRunning);
-        }
+        let line = match read_bounded_line(stream) {
+            Ok(Some(l)) => l,
+            Ok(None) => return Err(IpcError::NotRunning),
+            Err(e) => return Err(IpcError::Io(e)),
+        };
         Ok(serde_json::from_str(&line)?)
     }
 }

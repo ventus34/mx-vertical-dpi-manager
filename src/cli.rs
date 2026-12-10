@@ -10,7 +10,7 @@ use crate::config::{
     ConfigStore, default_config_path, default_state_dir, parse_presets_csv, validate_dpi,
 };
 use crate::controller::commands::{Command, CommandRequest};
-use crate::controller::state::{ConnectionState, DpiSyncState, EngineSnapshot};
+use crate::controller::state::EngineSnapshot;
 use crate::controller::worker::{HidWorker, WorkerOptions};
 use crate::hidpp::discovery::{HidapiEnumerator, TransportPool, discover_devices};
 use crate::hidpp::features::dpi::SetDpiOutcome;
@@ -752,7 +752,5 @@ fn run_diagnostics(json: bool) -> u8 {
         }
     }
 
-    let _ = ConnectionState::Disconnected;
-    let _ = DpiSyncState::Unknown;
     0
 }

@@ -70,6 +70,7 @@ pub enum ConfigLoadStatus {
     NotFoundUsingDefaults,
     MigratedLegacy { backup_path: Option<PathBuf> },
     CorruptBackedUp { backup_path: PathBuf },
+    CorruptBackupFailed,
 }
 
 #[derive(Debug, Clone)]
@@ -217,17 +218,27 @@ pub fn load_config_from(path: &Path) -> ConfigLoadResult {
         Ok(v) if v.is_object() => v,
         Ok(_) | Err(_) => {
             let ts = unix_timestamp_secs();
-            let backup_path = create_backup_copy(path, &format!("corrupt.{ts}.bak"))
-                .unwrap_or_else(|| path.with_extension(format!("corrupt.{ts}.bak")));
+            if let Some(backup_path) = create_backup_copy(path, &format!("corrupt.{ts}.bak")) {
+                let msg = format!(
+                    "Invalid JSON in {}; preserved recoverable backup at {}",
+                    path.display(),
+                    backup_path.display()
+                );
+                warn!("{msg}");
+                return ConfigLoadResult {
+                    config: AppConfig::default(),
+                    status: ConfigLoadStatus::CorruptBackedUp { backup_path },
+                    warning: Some(msg),
+                };
+            }
             let msg = format!(
-                "Invalid JSON in {}; preserved recoverable backup at {}",
-                path.display(),
-                backup_path.display()
+                "Invalid JSON in {}; failed to create backup copy, so the original file will not be overwritten",
+                path.display()
             );
             warn!("{msg}");
             return ConfigLoadResult {
                 config: AppConfig::default(),
-                status: ConfigLoadStatus::CorruptBackedUp { backup_path },
+                status: ConfigLoadStatus::CorruptBackupFailed,
                 warning: Some(msg),
             };
         }
@@ -390,6 +401,11 @@ impl ConfigStore {
 
     /// Update the in-memory config and atomically write to disk only if it changed.
     pub fn update_and_save(&mut self, next: AppConfig) -> Result<bool, ConfigError> {
+        if self.load_status == ConfigLoadStatus::CorruptBackupFailed {
+            return Err(ConfigError::Io(std::io::Error::other(
+                "refusing to overwrite corrupt config because backup failed",
+            )));
+        }
         validate_dpi(next.current_dpi)?;
         let mut normalized = next;
         normalized.schema_version = SCHEMA_VERSION;

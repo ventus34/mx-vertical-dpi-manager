@@ -340,10 +340,14 @@ impl<T: HidTransport, C: Clock> TransportDispatcher<T, C> {
                 IncomingPacket::ErrorV1 {
                     device_index: e_dev,
                     sub_id,
-                    address: _,
+                    address,
                     error_code,
                 } => {
-                    if e_dev == device_index && sub_id == feature_index {
+                    let expected_addr = ((function_id & 0x0F) << 4) | (sw_id & 0x0F);
+                    if e_dev == device_index
+                        && sub_id == feature_index
+                        && (address == 0 || address == expected_addr)
+                    {
                         return Err(HidppError::ProtocolV1 {
                             sub_id,
                             code: error_code,

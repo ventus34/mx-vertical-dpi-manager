@@ -22,11 +22,13 @@ struct SettingsApp {
     state_dir: std::path::PathBuf,
     shared: Arc<Mutex<SharedState>>,
     slider_dpi: u16,
+    last_committed_dpi: u16,
     presets_input: String,
     presets_dirty: bool,
     status_banner: Option<String>,
     last_seen_desired: Option<u16>,
     last_seen_presets: Vec<u16>,
+    initial_focus_sent: bool,
 }
 
 impl SettingsApp {
@@ -66,11 +68,25 @@ impl SettingsApp {
         // Reactive background poller active ONLY while settings window is open.
         let poll_dir = state_dir.clone();
         let poll_shared = shared.clone();
+        let focus_ctx = ctx.clone();
         let _ = thread::Builder::new()
             .name("mxdpi-settings-poll".into())
             .spawn(move || {
+                let focus_path = poll_dir.join("settings.focus");
+                let mut last_focus_mtime = std::fs::metadata(&focus_path)
+                    .and_then(|m| m.modified())
+                    .ok();
                 loop {
                     thread::sleep(Duration::from_millis(900));
+                    let cur_focus_mtime = std::fs::metadata(&focus_path)
+                        .and_then(|m| m.modified())
+                        .ok();
+                    if cur_focus_mtime.is_some() && cur_focus_mtime != last_focus_mtime {
+                        last_focus_mtime = cur_focus_mtime;
+                        focus_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        focus_ctx.request_repaint();
+                    }
+
                     let next_snap = send_ipc_request(&poll_dir, &IpcRequest::Status);
                     let mut changed = false;
                     {
@@ -112,28 +128,34 @@ impl SettingsApp {
             state_dir,
             shared,
             slider_dpi,
+            last_committed_dpi: slider_dpi,
             presets_input,
             presets_dirty: false,
             status_banner: None,
             last_seen_desired: Some(slider_dpi),
             last_seen_presets: presets,
+            initial_focus_sent: false,
         }
     }
 
-    fn send_command(&mut self, req: IpcRequest) {
+    fn send_command(&mut self, req: IpcRequest) -> bool {
         match send_ipc_request(&self.state_dir, &req) {
             Ok(IpcResponse::Snapshot(snap))
             | Ok(IpcResponse::DpiApplied { snapshot: snap, .. }) => {
                 let mut guard = self.shared.lock().unwrap();
                 guard.snapshot = Some(*snap);
                 guard.ipc_error = None;
+                self.status_banner = None;
+                true
             }
-            Ok(IpcResponse::Ok) => {}
+            Ok(IpcResponse::Ok) => true,
             Ok(IpcResponse::Error(msg)) => {
                 self.status_banner = Some(msg);
+                false
             }
             Err(e) => {
                 self.status_banner = Some(format!("IPC error: {e}"));
+                false
             }
         }
     }
@@ -150,13 +172,20 @@ impl eframe::App for SettingsApp {
             )
         };
 
+        if !self.initial_focus_sent {
+            self.initial_focus_sent = true;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
         if let Some(ref snap) = snap_opt {
             if self.last_seen_desired != Some(snap.desired_dpi) {
-                self.slider_dpi = snap
+                let next_dpi = snap
                     .device
                     .as_ref()
                     .and_then(|d| d.observed_dpi)
                     .unwrap_or(snap.desired_dpi);
+                self.slider_dpi = next_dpi;
+                self.last_committed_dpi = next_dpi;
                 self.last_seen_desired = Some(snap.desired_dpi);
             }
             if !self.presets_dirty && self.last_seen_presets != snap.config.presets {
@@ -234,10 +263,8 @@ impl eframe::App for SettingsApp {
                 ui.set_width(ui.available_width());
                 ui.strong("Sensor DPI");
 
-                let (min_dpi, max_dpi, step) = snap
-                    .device
-                    .as_ref()
-                    .and_then(|d| d.supported_dpi.as_ref())
+                let caps_opt = snap.device.as_ref().and_then(|d| d.supported_dpi.as_ref());
+                let (min_dpi, max_dpi, step) = caps_opt
                     .map(|c| {
                         (
                             c.min().unwrap_or(400),
@@ -254,13 +281,19 @@ impl eframe::App for SettingsApp {
                         .suffix(" DPI"),
                 );
                 if slider_resp.changed() {
-                    self.slider_dpi = val;
+                    self.slider_dpi = caps_opt.and_then(|c| c.nearest(val)).unwrap_or(val);
                 }
-                if slider_resp.drag_stopped() {
-                    self.send_command(IpcRequest::SetDpi {
-                        dpi: self.slider_dpi,
+                let should_commit = slider_resp.drag_stopped()
+                    || slider_resp.lost_focus()
+                    || (slider_resp.changed() && !slider_resp.dragged() && !slider_resp.has_focus());
+                if should_commit && self.slider_dpi != self.last_committed_dpi {
+                    let dpi_to_send = self.slider_dpi;
+                    if self.send_command(IpcRequest::SetDpi {
+                        dpi: dpi_to_send,
                         persist: true,
-                    });
+                    }) {
+                        self.last_committed_dpi = dpi_to_send;
+                    }
                 }
 
                 ui.horizontal_wrapped(|ui| {
@@ -268,10 +301,12 @@ impl eframe::App for SettingsApp {
                         let selected = snap.device.as_ref().and_then(|d| d.observed_dpi) == Some(preset);
                         if ui.selectable_label(selected, format!("{preset}")).clicked() {
                             self.slider_dpi = preset;
-                            self.send_command(IpcRequest::SetDpi {
+                            if self.send_command(IpcRequest::SetDpi {
                                 dpi: preset,
                                 persist: true,
-                            });
+                            }) {
+                                self.last_committed_dpi = preset;
+                            }
                         }
                     }
                 });
@@ -301,9 +336,10 @@ impl eframe::App for SettingsApp {
                     if ui.button("Save").clicked() {
                         match parse_presets_csv(&self.presets_input) {
                             Ok(parsed) => {
-                                self.presets_dirty = false;
-                                self.status_banner = Some(format!("Saved presets: {parsed:?}"));
-                                self.send_command(IpcRequest::UpdatePresets(parsed));
+                                if self.send_command(IpcRequest::UpdatePresets(parsed.clone())) {
+                                    self.presets_dirty = false;
+                                    self.status_banner = Some(format!("Saved presets: {parsed:?}"));
+                                }
                             }
                             Err(e) => {
                                 self.status_banner = Some(format!("Invalid presets: {e}"));

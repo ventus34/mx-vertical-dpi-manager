@@ -1,6 +1,6 @@
 # Manual Hardware & Platform Verification Checklist
 
-Automated mock tests verify packet encoding, request/event routing, discovery deduplication, config migration, preset cycling, state reconciliation, single-instance locking, and local IPC. Physical hardware behavior, OS permissions, and power-cycle persistence **must** be verified manually on real devices before archiving/removing the legacy Python reference files.
+Automated mock tests verify packet encoding, request/event routing, discovery deduplication, config migration, preset cycling, state reconciliation, single-instance locking, and local IPC. Physical hardware behavior, OS permissions, and power-cycle persistence **must** be verified manually on real devices.
 
 > **Prerequisite:** Quit **Logi Options / Logi Options+** before testing so it does not contend for HID++ vendor collections (also test the conflict case explicitly below).
 

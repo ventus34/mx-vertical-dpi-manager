@@ -36,12 +36,8 @@ pub fn known_device_info(product_id: u16) -> Option<(&'static str, ConnectionKin
 }
 
 /// Filter HID interfaces to candidate vendor HID++ collections.
-pub fn is_candidate_hid_interface(usage_page: u16, platform_is_mac_or_win: bool) -> bool {
-    if platform_is_mac_or_win {
-        matches!(usage_page, 0xFF00 | 0xFF43 | 0xFFA0 | 0x0000)
-    } else {
-        true
-    }
+pub fn is_candidate_hid_interface(usage_page: u16, _platform_is_mac_or_win: bool) -> bool {
+    matches!(usage_page, 0xFF00 | 0xFF43 | 0xFFA0 | 0x0000)
 }
 
 /// Enumerates and opens physical HID transports.
@@ -66,6 +62,10 @@ impl HidapiEnumerator {
             }
             let usage_page = info.usage_page();
             if !is_candidate_hid_interface(usage_page, filter_usage) {
+                continue;
+            }
+            #[cfg(target_os = "windows")]
+            if usage_page == 0xFF00 && matches!(info.usage(), 0x0001 | 0x0004) {
                 continue;
             }
 
@@ -263,15 +263,18 @@ where
                     Err(_) => continue,
                 };
 
-            let feat_set_idx =
+            let feat_set_idx = if name_idx.is_none() {
                 match resolve_feature_index(disp, dev_idx, &mut cache, FEATURE_FEATURE_SET) {
                     Ok(v) => v,
                     Err(HidppError::Disconnected(_)) => {
                         transport_disconnected = true;
                         break;
                     }
-                    Err(_) => continue,
-                };
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
 
             if name_idx.is_none() && feat_set_idx.is_none() {
                 continue;

@@ -89,29 +89,13 @@ where
         event_tx: Option<Sender<EngineEvent>>,
         options: WorkerOptions,
     ) -> Self {
-        // Apply CLI overrides if supplied
-        let mut cfg = config_store.get().clone();
-        let mut persist_override = false;
+        // Persist only explicit `--dpi` override; keep other CLI flags as session overrides.
         if let Some(dpi) = options.override_dpi
             && validate_dpi(dpi).is_ok()
         {
-            cfg.current_dpi = dpi;
-            persist_override = true;
+            let _ = config_store.set_current_dpi(dpi, true);
         }
-        if let Some(ref p) = options.override_presets
-            && let Ok(valid) = validate_and_normalize_presets(p)
-        {
-            cfg.presets = valid;
-        }
-        if let Some(bc) = options.override_button_cycle {
-            cfg.top_button_cycle = bc;
-        }
-        if let Some(secs) = options.override_interval_secs {
-            cfg.check_interval = secs.clamp(1, 300);
-        }
-        if persist_override {
-            let _ = config_store.update_and_save(cfg.clone());
-        }
+        let cfg = Self::layer_overrides(config_store.get().clone(), &options);
 
         let desired_dpi = cfg.current_dpi;
         let now = clock.now();
@@ -148,6 +132,25 @@ where
 
     pub fn active_config(&self) -> &AppConfig {
         &self.snapshot.config
+    }
+
+    fn layer_overrides(mut cfg: AppConfig, options: &WorkerOptions) -> AppConfig {
+        if let Some(ref p) = options.override_presets
+            && let Ok(valid) = validate_and_normalize_presets(p)
+        {
+            cfg.presets = valid;
+        }
+        if let Some(bc) = options.override_button_cycle {
+            cfg.top_button_cycle = bc;
+        }
+        if let Some(secs) = options.override_interval_secs {
+            cfg.check_interval = secs.clamp(1, 300);
+        }
+        cfg
+    }
+
+    fn effective_config(&self) -> AppConfig {
+        Self::layer_overrides(self.config_store.get().clone(), &self.options)
     }
 
     fn emit(&self, event: EngineEvent) {
@@ -299,11 +302,12 @@ where
             Command::UpdatePresets(new_presets) => {
                 match validate_and_normalize_presets(&new_presets) {
                     Ok(valid) => {
-                        let mut cfg = self.snapshot.config.clone();
+                        self.options.override_presets = None;
+                        let mut cfg = self.effective_config();
                         cfg.presets = valid;
-                        match self.config_store.update_and_save(cfg.clone()) {
+                        match self.config_store.update_and_save(cfg) {
                             Ok(_) => {
-                                self.snapshot.config = cfg;
+                                self.snapshot.config = self.effective_config();
                                 self.emit_snapshot();
                                 CommandOutcome::Ack(self.snapshot.clone())
                             }
@@ -314,12 +318,13 @@ where
                 }
             }
             Command::SetButtonCycle(enabled) => {
-                let mut cfg = self.snapshot.config.clone();
+                self.options.override_button_cycle = None;
+                let mut cfg = self.effective_config();
                 cfg.top_button_cycle = enabled;
-                if let Err(e) = self.config_store.update_and_save(cfg.clone()) {
+                if let Err(e) = self.config_store.update_and_save(cfg) {
                     CommandOutcome::Error(e.to_string())
                 } else {
-                    self.snapshot.config = cfg;
+                    self.snapshot.config = self.effective_config();
                     if let Some(ref mut dev) = self.active_device
                         && let Some(disp) = self.pool.get_mut(&dev.transport_id)
                     {
@@ -339,11 +344,11 @@ where
                 }
             }
             Command::SetAutoRestore(enabled) => {
-                let mut cfg = self.snapshot.config.clone();
+                let mut cfg = self.effective_config();
                 cfg.auto_restore = enabled;
-                match self.config_store.update_and_save(cfg.clone()) {
+                match self.config_store.update_and_save(cfg) {
                     Ok(_) => {
-                        self.snapshot.config = cfg;
+                        self.snapshot.config = self.effective_config();
                         self.emit_snapshot();
                         CommandOutcome::Ack(self.snapshot.clone())
                     }
@@ -351,11 +356,11 @@ where
                 }
             }
             Command::SetShowNotifications(enabled) => {
-                let mut cfg = self.snapshot.config.clone();
+                let mut cfg = self.effective_config();
                 cfg.show_notifications = enabled;
-                match self.config_store.update_and_save(cfg.clone()) {
+                match self.config_store.update_and_save(cfg) {
                     Ok(_) => {
-                        self.snapshot.config = cfg;
+                        self.snapshot.config = self.effective_config();
                         self.emit_snapshot();
                         CommandOutcome::Ack(self.snapshot.clone())
                     }
@@ -432,6 +437,7 @@ where
 
         let desired = self.snapshot.desired_dpi;
         let mut sync_state = DpiSyncState::Unknown;
+        let mut connect_error: Option<String> = None;
 
         if let Some(ref reading) = dpi_reading {
             if reading.current != desired && self.snapshot.config.auto_restore {
@@ -460,7 +466,9 @@ where
                         };
                     }
                     Err(e) => {
-                        sync_state = DpiSyncState::Error(e.to_string());
+                        let msg = e.to_string();
+                        connect_error = Some(msg.clone());
+                        sync_state = DpiSyncState::Error(msg);
                     }
                 }
             } else if reading.current == desired {
@@ -478,7 +486,9 @@ where
                 Ok(cids) => cids,
                 Err(e) => {
                     warn!(error = %e, "failed to divert top button on connect");
-                    self.snapshot.last_error = Some(format!("Button divert failed: {e}"));
+                    if connect_error.is_none() {
+                        connect_error = Some(format!("Button divert failed: {e}"));
+                    }
                     Vec::new()
                 }
             }
@@ -517,7 +527,8 @@ where
         self.snapshot.connection_state = ConnectionState::Connected;
         self.snapshot.dpi_sync_state = sync_state;
         self.snapshot.device = Some(dev_snapshot);
-        self.snapshot.last_error = None;
+        self.snapshot.last_error =
+            connect_error.or_else(|| self.config_store.load_warning().map(str::to_string));
         self.snapshot.reconnect_attempt = 0;
         self.emit_snapshot();
     }
@@ -694,7 +705,9 @@ where
                 }
             }
             Ok(None) => {}
-            Err(HidppError::Disconnected(msg)) => self.handle_transport_lost(msg),
+            Err(e @ (HidppError::Disconnected(_) | HidppError::ProtocolV1 { .. })) => {
+                self.handle_transport_lost(e.to_string());
+            }
             Err(e) => {
                 debug!(error = %e, "battery poll failed");
             }
@@ -720,7 +733,8 @@ where
                 e @ (HidppError::Disconnected(_)
                 | HidppError::TransportRead(_)
                 | HidppError::TransportWrite(_)
-                | HidppError::Timeout { .. }),
+                | HidppError::Timeout { .. }
+                | HidppError::ProtocolV1 { .. }),
             ) => {
                 self.handle_transport_lost(e.to_string());
                 return;
@@ -764,7 +778,9 @@ where
                     self.emit_snapshot();
                 }
             }
-        } else if self.snapshot.dpi_sync_state != DpiSyncState::Confirmed {
+        } else if self.snapshot.dpi_sync_state != DpiSyncState::Confirmed
+            || self.snapshot.last_error.is_some()
+        {
             self.snapshot.dpi_sync_state = DpiSyncState::Confirmed;
             self.snapshot.last_error = None;
             self.emit_snapshot();
@@ -789,18 +805,19 @@ where
             return CommandOutcome::Error(msg);
         }
 
-        // Update desired DPI immediately when user requests a specific DPI.
-        self.snapshot.desired_dpi = dpi;
         self.write_dpi_to_hardware(dpi, persist, true)
     }
 
     fn cycle_preset(&mut self) -> CommandOutcome {
-        let reference = self
-            .snapshot
-            .device
-            .as_ref()
-            .and_then(|d| d.observed_dpi)
-            .unwrap_or(self.snapshot.desired_dpi);
+        let reference = if self.snapshot.dpi_sync_state == DpiSyncState::UnverifiedAck {
+            self.snapshot.desired_dpi
+        } else {
+            self.snapshot
+                .device
+                .as_ref()
+                .and_then(|d| d.observed_dpi)
+                .unwrap_or(self.snapshot.desired_dpi)
+        };
 
         let Some(target) = presets::next_preset(&self.snapshot.config.presets, reference) else {
             return CommandOutcome::Error("preset list is empty".into());
@@ -822,7 +839,7 @@ where
             {
                 return CommandOutcome::Error(e.to_string());
             }
-            self.snapshot.config = self.config_store.get().clone();
+            self.snapshot.config = self.effective_config();
             self.snapshot.desired_dpi = target_dpi;
             self.snapshot.dpi_sync_state = DpiSyncState::Unknown;
             self.emit_snapshot();
@@ -847,7 +864,7 @@ where
                         }
                         if persist_on_success {
                             let _ = self.config_store.set_current_dpi(dpi, true);
-                            self.snapshot.config = self.config_store.get().clone();
+                            self.snapshot.config = self.effective_config();
                         }
                         self.emit(EngineEvent::DpiChanged {
                             dpi,
@@ -862,7 +879,7 @@ where
                         self.snapshot.dpi_sync_state = DpiSyncState::UnverifiedAck;
                         if persist_on_success {
                             let _ = self.config_store.set_current_dpi(target_dpi, true);
-                            self.snapshot.config = self.config_store.get().clone();
+                            self.snapshot.config = self.effective_config();
                         }
                         self.emit(EngineEvent::DpiChanged {
                             dpi: target_dpi,
@@ -898,7 +915,8 @@ where
             Err(
                 e @ (HidppError::Disconnected(_)
                 | HidppError::TransportRead(_)
-                | HidppError::TransportWrite(_)),
+                | HidppError::TransportWrite(_)
+                | HidppError::ProtocolV1 { .. }),
             ) => {
                 let msg = e.to_string();
                 self.handle_transport_lost(msg.clone());

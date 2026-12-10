@@ -126,6 +126,9 @@ pub fn install_autostart(
     }
 
     if headless {
+        if desktop.exists() {
+            let _ = fs::remove_file(&desktop);
+        }
         if let Some(parent) = unit.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -137,6 +140,18 @@ pub fn install_autostart(
             .args(["--user", "enable", LINUX_SYSTEMD_UNIT])
             .output();
     } else {
+        if unit.exists()
+            && let Ok(contents) = fs::read_to_string(&unit)
+            && !is_legacy_python_systemd(&contents)
+        {
+            let _ = Command::new("systemctl")
+                .args(["--user", "disable", "--now", LINUX_SYSTEMD_UNIT])
+                .output();
+            let _ = fs::remove_file(&unit);
+            let _ = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .output();
+        }
         if let Some(parent) = desktop.parent() {
             fs::create_dir_all(parent)?;
         }

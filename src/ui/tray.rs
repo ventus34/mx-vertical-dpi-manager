@@ -40,6 +40,7 @@ enum MenuAction {
     ToggleButtonCycle,
     ToggleAutoRestore,
     ToggleAutostart,
+    #[cfg(feature = "settings-ui")]
     OpenSettings,
     Reconnect,
     Quit,
@@ -223,10 +224,13 @@ impl TrayApplication {
         menu.append(&PredefinedMenuItem::separator())
             .map_err(|e| e.to_string())?;
 
-        let item_settings = MenuItem::new("Configure presets…", true, None);
-        self.menu_actions
-            .insert(item_settings.id().clone(), MenuAction::OpenSettings);
-        menu.append(&item_settings).map_err(|e| e.to_string())?;
+        #[cfg(feature = "settings-ui")]
+        {
+            let item_settings = MenuItem::new("Configure presets…", true, None);
+            self.menu_actions
+                .insert(item_settings.id().clone(), MenuAction::OpenSettings);
+            menu.append(&item_settings).map_err(|e| e.to_string())?;
+        }
 
         let item_reconnect = MenuItem::new("Reconnect device", true, None);
         self.menu_actions
@@ -258,19 +262,32 @@ impl TrayApplication {
         }
     }
 
+    fn touch_settings_focus(state_dir: &std::path::Path) {
+        let focus_path = state_dir.join("settings.focus");
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let _ = std::fs::write(focus_path, ts.to_string());
+    }
+
     fn spawn_settings_window(&mut self) {
+        let state_dir = default_state_dir();
         if let Some(ref mut child) = self.settings_child {
             match child.try_wait() {
-                Ok(None) => return, // already running
+                Ok(None) => {
+                    Self::touch_settings_focus(&state_dir);
+                    return;
+                }
                 Ok(Some(_)) | Err(_) => self.settings_child = None,
             }
         }
 
         // Check lock quickly without holding it (child process acquires its own lock).
-        let state_dir = default_state_dir();
         if let Ok(test_lock) = SettingsWindowLock::try_acquire(&state_dir) {
             drop(test_lock);
         } else {
+            Self::touch_settings_focus(&state_dir);
             return;
         }
 
@@ -329,6 +346,7 @@ impl TrayApplication {
                 self.autostart = platform::autostart_status();
                 self.refresh_tray_visuals();
             }
+            #[cfg(feature = "settings-ui")]
             MenuAction::OpenSettings => {
                 self.spawn_settings_window();
             }

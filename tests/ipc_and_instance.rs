@@ -289,3 +289,52 @@ fn ipc_client_talks_to_running_mock_engine_and_shuts_down() {
 
     let _ = HashMap::<u16, u8>::new();
 }
+
+#[test]
+fn unix_socket_path_respects_state_dir_and_rejects_oversized_ipc_line() {
+    let tmp = TempDir::new("sock_bounds");
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            mx_dpi_manager::ipc::unix_socket_path(tmp.path()),
+            tmp.path().join("mxdpi.sock")
+        );
+        let very_long = tmp
+            .path()
+            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let hashed = mx_dpi_manager::ipc::unix_socket_path(&very_long);
+        assert!(hashed.as_os_str().len() <= 96);
+    }
+
+    let _lock = InstanceLock::try_acquire(tmp.path()).unwrap();
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let ipc = IpcServer::start(tmp.path(), cmd_tx, None).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        let sock = mx_dpi_manager::ipc::unix_socket_path(tmp.path());
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        let mut huge = vec![b'a'; 17 * 1024];
+        huge.push(b'\n');
+        if let Err(e) = stream.write_all(&huge) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+        }
+        let _ = stream.flush();
+
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream);
+        reader.read_line(&mut line).unwrap();
+        let resp: IpcResponse = serde_json::from_str(&line).unwrap();
+        match resp {
+            IpcResponse::Error(msg) => {
+                assert!(msg.contains("maximum line size"), "unexpected msg: {msg}");
+            }
+            other => panic!("expected Error response, got {other:?}"),
+        }
+    }
+
+    ipc.stop();
+}

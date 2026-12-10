@@ -14,7 +14,8 @@ use mx_dpi_manager::hidpp::discovery::mock::MockEnumerator;
 use mx_dpi_manager::hidpp::features::dpi::SetDpiOutcome;
 use mx_dpi_manager::hidpp::packet::{
     CID_TOP_BUTTON_DPI, FEATURE_ADJUSTABLE_DPI, FEATURE_DEVICE_NAME, FEATURE_FEATURE_SET,
-    FEATURE_REPROG_CONTROLS_V4, FEATURE_UNIFIED_BATTERY, REPORT_LONG,
+    FEATURE_REPROG_CONTROLS_V4, FEATURE_UNIFIED_BATTERY, HIDPP10_ERROR_SUB_ID, REPORT_LONG,
+    REPORT_SHORT,
 };
 use mx_dpi_manager::hidpp::transport::TransportId;
 use mx_dpi_manager::hidpp::transport::mock::{FakeClock, MockTransport};
@@ -467,6 +468,322 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
     assert!(!worker.step_nonblocking());
     let _ = q_rx.recv().unwrap();
     assert_eq!(hw.lock().unwrap().divert_flags, 0x02);
+}
+
+#[test]
+fn protocol_v1_offline_triggers_reconnect_and_rediverts_at_matching_dpi() {
+    let tmp = TempDir::new("v1_offline");
+    let cfg_path = tmp.path("config.json");
+    let clock = FakeClock::new();
+    let shared_enum = SharedEnumerator::default();
+
+    let id = TransportId {
+        path: "usb://rx-v1".into(),
+        vendor_id: 0x046D,
+        product_id: 0xC52B,
+        serial_number: Some("RXV1".into()),
+        interface_number: 2,
+        usage_page: 0xFF00,
+        usage: 2,
+        product_string: Some("Unifying Receiver".into()),
+    };
+    let hw = Arc::new(Mutex::new(HardwareSim {
+        current_dpi: 1400,
+        default_dpi: 1000,
+        ..Default::default()
+    }));
+
+    let offline = Arc::new(Mutex::new(false));
+    let id_c = id.clone();
+    let clk_c = clock.clone();
+    let hw_c = hw.clone();
+    let offline_c = offline.clone();
+    shared_enum.register(id, move || {
+        let mut m = MockTransport::new(id_c.path.clone(), id_c.product_id)
+            .with_id(id_c.clone())
+            .with_clock(clk_c.clone());
+        let hw_inner = hw_c.clone();
+        let off_inner = offline_c.clone();
+        m.set_responder(move |req, reads| {
+            let dev_idx = req[1];
+            let feat_idx = req[2];
+            let fn_id = req[3] >> 4;
+            let sw_id = req[3] & 0x0F;
+            if *off_inner.lock().unwrap() {
+                reads.push_back(Ok(vec![
+                    REPORT_SHORT,
+                    dev_idx,
+                    HIDPP10_ERROR_SUB_ID,
+                    feat_idx,
+                    req[3],
+                    0x04, // ERR_RESOURCE_ERROR
+                    0x00,
+                ]));
+                return;
+            }
+            let mut s = hw_inner.lock().unwrap();
+            match feat_idx {
+                0x00 => {
+                    let fid = u16::from_be_bytes([req[4], req[5]]);
+                    let idx = match fid {
+                        FEATURE_DEVICE_NAME => 0x02,
+                        FEATURE_ADJUSTABLE_DPI => 0x04,
+                        FEATURE_REPROG_CONTROLS_V4 => 0x05,
+                        _ => 0x00,
+                    };
+                    reads.push_back(Ok(reply(dev_idx, 0x00, fn_id, sw_id, &[idx])));
+                }
+                0x02 => {
+                    let name = b"MX Vertical";
+                    if fn_id == 0x00 {
+                        reads.push_back(Ok(reply(dev_idx, 0x02, 0x00, sw_id, &[name.len() as u8])));
+                    } else {
+                        let off = usize::from(req[4]).min(name.len());
+                        reads.push_back(Ok(reply(dev_idx, 0x02, 0x01, sw_id, &name[off..])));
+                    }
+                }
+                0x04 => match fn_id {
+                    0x01 => reads.push_back(Ok(reply(
+                        dev_idx,
+                        0x04,
+                        0x01,
+                        sw_id,
+                        &[0x00, 0x01, 0x90, 0xE0, 0x32, 0x0F, 0xA0, 0x00, 0x00],
+                    ))),
+                    0x02 => {
+                        let c = s.current_dpi.to_be_bytes();
+                        let d = s.default_dpi.to_be_bytes();
+                        reads.push_back(Ok(reply(
+                            dev_idx,
+                            0x04,
+                            0x02,
+                            sw_id,
+                            &[0x00, c[0], c[1], d[0], d[1]],
+                        )));
+                    }
+                    0x03 => {
+                        s.current_dpi = u16::from_be_bytes([req[5], req[6]]);
+                        reads.push_back(Ok(reply(dev_idx, 0x04, 0x03, sw_id, &[0x00, 0x00, 0x00])));
+                    }
+                    _ => {}
+                },
+                0x05 => match fn_id {
+                    0x00 => reads.push_back(Ok(reply(dev_idx, 0x05, 0x00, sw_id, &[1]))),
+                    0x01 => {
+                        let cid_b = CID_TOP_BUTTON_DPI.to_be_bytes();
+                        reads.push_back(Ok(reply(
+                            dev_idx,
+                            0x05,
+                            0x01,
+                            sw_id,
+                            &[cid_b[0], cid_b[1], 0x00, 0x53, 0x20, 0x00, 0x00, 0x00, 0x00],
+                        )));
+                    }
+                    0x03 => {
+                        s.divert_flags = req[6];
+                        reads.push_back(Ok(reply(dev_idx, 0x05, 0x03, sw_id, &req[4..9])));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        });
+        Ok(m)
+    });
+
+    let (_cmd_tx, cmd_rx) = mpsc::channel();
+    let mut worker = HidWorker::new(
+        shared_enum,
+        clock.clone(),
+        ConfigStore::open_at(cfg_path),
+        cmd_rx,
+        None,
+        WorkerOptions::default(),
+    );
+
+    assert!(worker.step_nonblocking());
+    assert_eq!(
+        worker.snapshot().connection_state,
+        ConnectionState::Connected
+    );
+    assert_eq!(hw.lock().unwrap().divert_flags, 0x03);
+
+    // Mouse sleeps on receiver slot -> ProtocolV1 error -> must enter Reconnecting
+    *offline.lock().unwrap() = true;
+    clock.advance(Duration::from_secs(3));
+    assert!(worker.step_nonblocking());
+    assert_eq!(
+        worker.snapshot().connection_state,
+        ConnectionState::Reconnecting
+    );
+
+    // Mouse wakes up with DPI still 1400, but volatile divert_flags cleared
+    *offline.lock().unwrap() = false;
+    hw.lock().unwrap().divert_flags = 0x00;
+    clock.advance(Duration::from_secs(2));
+    assert!(worker.step_nonblocking());
+    assert_eq!(
+        worker.snapshot().connection_state,
+        ConnectionState::Connected
+    );
+    assert_eq!(hw.lock().unwrap().divert_flags, 0x03);
+    assert!(worker.snapshot().last_error.is_none());
+}
+
+#[test]
+fn unverified_ack_cycles_and_cli_overrides_survive_dpi_persist() {
+    let tmp = TempDir::new("cli_overrides");
+    let cfg_path = tmp.path("config.json");
+    let clock = FakeClock::new();
+    let shared_enum = SharedEnumerator::default();
+
+    let id = TransportId {
+        path: "bt://unverified".into(),
+        vendor_id: 0x046D,
+        product_id: 0xB020,
+        serial_number: None,
+        interface_number: 0,
+        usage_page: 0xFF43,
+        usage: 1,
+        product_string: Some("MX Vertical".into()),
+    };
+    let readback_broken = Arc::new(Mutex::new(false));
+    let id_c = id.clone();
+    let clk_c = clock.clone();
+    let rb_c = readback_broken.clone();
+    shared_enum.register(id, move || {
+        let mut m = MockTransport::new(id_c.path.clone(), id_c.product_id)
+            .with_id(id_c.clone())
+            .with_clock(clk_c.clone());
+        let rb = rb_c.clone();
+        let dpi_val = Arc::new(Mutex::new(1000u16));
+        m.set_responder(move |req, reads| {
+            let dev_idx = req[1];
+            let feat_idx = req[2];
+            let fn_id = req[3] >> 4;
+            let sw_id = req[3] & 0x0F;
+            match feat_idx {
+                0x00 => {
+                    let fid = u16::from_be_bytes([req[4], req[5]]);
+                    let idx = match fid {
+                        FEATURE_DEVICE_NAME => 0x02,
+                        FEATURE_ADJUSTABLE_DPI => 0x04,
+                        _ => 0x00,
+                    };
+                    reads.push_back(Ok(reply(dev_idx, 0x00, fn_id, sw_id, &[idx])));
+                }
+                0x02 => {
+                    let name = b"MX Vertical";
+                    if fn_id == 0x00 {
+                        reads.push_back(Ok(reply(dev_idx, 0x02, 0x00, sw_id, &[name.len() as u8])));
+                    } else {
+                        let off = usize::from(req[4]).min(name.len());
+                        reads.push_back(Ok(reply(dev_idx, 0x02, 0x01, sw_id, &name[off..])));
+                    }
+                }
+                0x04 => match fn_id {
+                    0x01 => reads.push_back(Ok(reply(
+                        dev_idx,
+                        0x04,
+                        0x01,
+                        sw_id,
+                        &[0x00, 0x01, 0x90, 0xE0, 0x32, 0x0F, 0xA0, 0x00, 0x00],
+                    ))),
+                    0x02 => {
+                        if *rb.lock().unwrap() {
+                            let mut err_pkt = vec![0u8; 20];
+                            err_pkt[0] = REPORT_LONG;
+                            err_pkt[1] = dev_idx;
+                            err_pkt[2] = 0xFF;
+                            err_pkt[3] = 0x04;
+                            err_pkt[4] = (fn_id << 4) | sw_id;
+                            err_pkt[5] = 0x07; // InvalidFunctionId -> UnverifiedAck on set_dpi
+                            reads.push_back(Ok(err_pkt));
+                        } else {
+                            let c = dpi_val.lock().unwrap().to_be_bytes();
+                            let d = 1000u16.to_be_bytes();
+                            reads.push_back(Ok(reply(
+                                dev_idx,
+                                0x04,
+                                0x02,
+                                sw_id,
+                                &[0x00, c[0], c[1], d[0], d[1]],
+                            )));
+                        }
+                    }
+                    0x03 => {
+                        *dpi_val.lock().unwrap() = u16::from_be_bytes([req[5], req[6]]);
+                        reads.push_back(Ok(reply(dev_idx, 0x04, 0x03, sw_id, &[0x00, 0x00, 0x00])));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        });
+        Ok(m)
+    });
+
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let mut worker = HidWorker::new(
+        shared_enum,
+        clock,
+        ConfigStore::open_at(cfg_path.clone()),
+        cmd_rx,
+        None,
+        WorkerOptions {
+            override_presets: Some(vec![800, 1600, 2400]),
+            override_button_cycle: Some(false),
+            ..WorkerOptions::default()
+        },
+    );
+
+    assert!(worker.step_nonblocking());
+    assert_eq!(worker.active_config().presets, vec![800, 1600, 2400]);
+    assert!(!worker.active_config().top_button_cycle);
+
+    // Enable broken read-back so set_dpi produces UnverifiedAck
+    *readback_broken.lock().unwrap() = true;
+
+    let (tx1, rx1) = mpsc::channel();
+    cmd_tx
+        .send(CommandRequest {
+            command: Command::CyclePreset,
+            reply: Some(tx1),
+        })
+        .unwrap();
+    assert!(worker.step_nonblocking());
+    match rx1.recv().unwrap() {
+        CommandOutcome::DpiApplied { outcome, snapshot } => {
+            assert_eq!(outcome, SetDpiOutcome::UnverifiedAck);
+            assert_eq!(snapshot.desired_dpi, 1600);
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // Second CyclePreset must advance 1600 -> 2400 instead of repeating 1600!
+    let (tx2, rx2) = mpsc::channel();
+    cmd_tx
+        .send(CommandRequest {
+            command: Command::CyclePreset,
+            reply: Some(tx2),
+        })
+        .unwrap();
+    assert!(worker.step_nonblocking());
+    match rx2.recv().unwrap() {
+        CommandOutcome::DpiApplied { outcome, snapshot } => {
+            assert_eq!(outcome, SetDpiOutcome::UnverifiedAck);
+            assert_eq!(snapshot.desired_dpi, 2400);
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // CLI session overrides (--presets, --no-button) must survive persisted DPI updates
+    assert_eq!(worker.active_config().presets, vec![800, 1600, 2400]);
+    assert!(!worker.active_config().top_button_cycle);
+    let disk_cfg = ConfigStore::open_at(cfg_path);
+    assert_eq!(disk_cfg.get().current_dpi, 2400);
+    assert_eq!(disk_cfg.get().presets, vec![1000, 1400, 1800, 2400]);
+    assert!(disk_cfg.get().top_button_cycle);
 }
 
 type TransportFactory = Box<dyn FnMut() -> Result<MockTransport, HidppError> + Send>;

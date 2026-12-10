@@ -3,8 +3,9 @@
 - **Upstream repository**: `https://github.com/ventus34/mx-vertical-dpi-manager`
 - **Baseline commit**: `c3457697952be1127bf83b7c825b628dfb8ceefc` (`main`)
 - **Migration branch**: `rust-migration`
+- **Status**: Legacy Python/C files listed below have been removed from the repository post-migration; runtime migration for legacy config aliases and autostart entries remains supported in Rust.
 
-## Inventory of Existing Python Baseline
+## Inventory of Removed Python Baseline
 
 | File | Role | Lines | Notes |
 |---|---|---:|---|

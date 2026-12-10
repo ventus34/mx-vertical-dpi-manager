@@ -1,34 +1,6 @@
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[cod]
-*$py.class
-
-# C / Compiler build artifacts
-*.o
-*.obj
-*.so
-*.dylib
-*.dll
-*.exe
-*.exp
-*.lib
-*.pdb
-*.ilk
-*.dSYM/
-
 # Build outputs & Bundles
-build/
 dist/
-*.egg-info/
 MX DPI Manager.app/
-MX DPI Manager.exe
-
-# Virtual environments
-.env
-.venv
-env/
-venv/
-ENV/
 
 # macOS system files
 .DS_Store

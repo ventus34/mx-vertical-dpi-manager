@@ -1,17 +1,48 @@
 //! Non-blocking desktop notifications and subtle platform audio feedback.
 
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
-/// Fire-and-forget desktop notification and subtle audio cue for user-initiated or button DPI changes.
-pub fn notify_dpi_change(device_name: &str, dpi: u16) {
-    let title = device_name.to_string();
-    let body = format!("DPI: {dpi}");
+struct NotifyQueue {
+    pending: Mutex<Option<(String, String)>>,
+    cv: Condvar,
+}
 
-    let _ = thread::Builder::new()
-        .name("mxdpi-notify".into())
-        .spawn(move || {
-            send_platform_notification(&title, &body);
+fn notify_queue() -> &'static Arc<NotifyQueue> {
+    static QUEUE: OnceLock<Arc<NotifyQueue>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let q = Arc::new(NotifyQueue {
+            pending: Mutex::new(None),
+            cv: Condvar::new(),
         });
+        let worker_q = Arc::clone(&q);
+        let _ = thread::Builder::new()
+            .name("mxdpi-notify".into())
+            .spawn(move || {
+                loop {
+                    let item = {
+                        let mut guard = worker_q.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_none() {
+                            guard = worker_q.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        guard.take()
+                    };
+                    if let Some((title, body)) = item {
+                        send_platform_notification(&title, &body);
+                    }
+                }
+            });
+        q
+    })
+}
+
+/// Fire-and-forget desktop notification and subtle audio cue for user-initiated or button DPI changes.
+/// Coalesces rapid consecutive updates on a single dedicated background worker thread.
+pub fn notify_dpi_change(device_name: &str, dpi: u16) {
+    let q = notify_queue();
+    let mut guard = q.pending.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((device_name.to_string(), format!("DPI: {dpi}")));
+    q.cv.notify_one();
 }
 
 #[cfg(target_os = "macos")]

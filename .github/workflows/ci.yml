@@ -91,9 +91,12 @@ jobs:
           chmod +x packaging/macos/build_app.sh
           ./packaging/macos/build_app.sh
           mkdir -p dist/${{ matrix.artifact }}
-          cp -R "MX DPI Manager.app" dist/${{ matrix.artifact }}/
-          cp target/release/mxdpi dist/${{ matrix.artifact }}/mxdpi-cli
-          (cd dist/${{ matrix.artifact }} && zip -r -q "MX-DPI-Manager-macos-arm64.zip" "MX DPI Manager.app" mxdpi-cli && shasum -a 256 "MX-DPI-Manager-macos-arm64.zip" > SHA256SUMS.txt)
+          STAGE_DIR="$(mktemp -d)"
+          cp -R "MX DPI Manager.app" "$STAGE_DIR/"
+          cp target/release/mxdpi "$STAGE_DIR/mxdpi-cli"
+          ditto -c -k --sequesterRsrc "$STAGE_DIR" "dist/${{ matrix.artifact }}/MX-DPI-Manager-macos-arm64.zip"
+          rm -rf "$STAGE_DIR"
+          (cd dist/${{ matrix.artifact }} && shasum -a 256 "MX-DPI-Manager-macos-arm64.zip" > SHA256SUMS.txt)
 
       - name: Package Windows artifacts
         if: matrix.os == 'windows-latest'

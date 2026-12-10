@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use mx_dpi_manager::hidpp::HidppError;
 use mx_dpi_manager::hidpp::discovery::mock::MockEnumerator;
 use mx_dpi_manager::hidpp::discovery::{
-    TransportPool, deduplicate_candidate_transports, discover_devices,
+    TransportPool, deduplicate_candidate_transports, discover_devices, is_candidate_hid_interface,
 };
 use mx_dpi_manager::hidpp::features::battery::{
     BatteryChargeStatus, BatteryLevel, parse_battery_status, parse_unified_battery,
@@ -11,13 +11,16 @@ use mx_dpi_manager::hidpp::features::battery::{
 use mx_dpi_manager::hidpp::features::controls::{
     ControlInfo, DivertedButtonTracker, FLAG_DIVERTABLE, select_divertable_top_buttons,
 };
-use mx_dpi_manager::hidpp::features::dpi::{SetDpiOutcome, parse_dpi_list_payload};
+use mx_dpi_manager::hidpp::features::dpi::{
+    SetDpiOutcome, parse_dpi_list_payload, read_dpi, read_supported_dpi, write_dpi,
+};
 use mx_dpi_manager::hidpp::packet::{
     CID_TOP_BUTTON_ALT, CID_TOP_BUTTON_DPI, FEATURE_ADJUSTABLE_DPI, FEATURE_DEVICE_NAME,
-    FEATURE_FEATURE_SET, FEATURE_REPROG_CONTROLS_V4, FEATURE_UNIFIED_BATTERY, REPORT_LONG,
+    FEATURE_EXTENDED_ADJUSTABLE_DPI, FEATURE_FEATURE_SET, FEATURE_REPROG_CONTROLS_V4,
+    FEATURE_UNIFIED_BATTERY, REPORT_LONG,
 };
-use mx_dpi_manager::hidpp::transport::TransportId;
 use mx_dpi_manager::hidpp::transport::mock::{FakeClock, MockTransport};
+use mx_dpi_manager::hidpp::transport::{TransportDispatcher, TransportId};
 
 fn reply(dev_idx: u8, feat_idx: u8, fn_id: u8, sw_id: u8, params: &[u8]) -> Vec<u8> {
     let mut pkt = vec![0u8; 20];
@@ -529,4 +532,96 @@ fn deduplicates_identical_os_paths_across_usages() {
     assert_eq!(deduped[0].usage, 0x0002);
     assert_eq!(deduped[1].path, "DevSrvsID:4295739999");
     assert_eq!(deduped[1].usage, 0x0001);
+}
+
+#[test]
+fn candidate_hid_interface_filters_generic_desktop_everywhere() {
+    assert!(!is_candidate_hid_interface(0x0001, false));
+    assert!(!is_candidate_hid_interface(0x0001, true));
+    assert!(is_candidate_hid_interface(0xFF00, false));
+    assert!(is_candidate_hid_interface(0xFF43, false));
+    assert!(is_candidate_hid_interface(0xFFA0, false));
+    assert!(is_candidate_hid_interface(0x0000, false));
+}
+
+#[test]
+fn extended_adjustable_dpi_reads_and_preserves_lod() {
+    let clock = FakeClock::new();
+    let mut mock = MockTransport::new("usb://ext", 0xC548).with_clock(clock.clone());
+    let state = std::sync::Arc::new(std::sync::Mutex::new((1600u16, 1200u16, 0x02u8, 0u8)));
+    let state_c = state.clone();
+
+    mock.set_responder(move |req, reads| {
+        let dev_idx = req[1];
+        let feat_idx = req[2];
+        let fn_id = req[3] >> 4;
+        let sw_id = req[3] & 0x0F;
+        let mut st = state_c.lock().unwrap();
+
+        match feat_idx {
+            0x00 => {
+                let fid = u16::from_be_bytes([req[4], req[5]]);
+                let idx = if fid == FEATURE_EXTENDED_ADJUSTABLE_DPI {
+                    0x06
+                } else {
+                    0x00
+                };
+                reads.push_back(Ok(reply(dev_idx, 0x00, fn_id, sw_id, &[idx])));
+            }
+            0x06 => match fn_id {
+                0x02 => {
+                    reads.push_back(Ok(reply(
+                        dev_idx,
+                        0x06,
+                        0x02,
+                        sw_id,
+                        &[
+                            0x00, 0x00, 0x00, 0x01, 0x90, 0xE0, 0x32, 0x0F, 0xA0, 0x00, 0x00,
+                        ],
+                    )));
+                }
+                0x05 => {
+                    let x = st.0.to_be_bytes();
+                    let y = st.1.to_be_bytes();
+                    reads.push_back(Ok(reply(
+                        dev_idx,
+                        0x06,
+                        0x05,
+                        sw_id,
+                        &[0x00, x[0], x[1], y[0], y[1], st.2],
+                    )));
+                }
+                0x06 => {
+                    let new_x = u16::from_be_bytes([req[5], req[6]]);
+                    let new_y = u16::from_be_bytes([req[7], req[8]]);
+                    let new_lod = req[9];
+                    st.0 = new_x;
+                    st.1 = new_y;
+                    st.3 = new_lod;
+                    let xb = new_x.to_be_bytes();
+                    reads.push_back(Ok(reply(dev_idx, 0x06, 0x06, sw_id, &[0x00, xb[0], xb[1]])));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    });
+
+    let mut disp = TransportDispatcher::with_clock(mock, clock);
+    let mut cache = HashMap::new();
+
+    let caps = read_supported_dpi(&mut disp, 0x01, &mut cache)
+        .unwrap()
+        .unwrap();
+    assert_eq!(caps.min(), Some(400));
+    assert_eq!(caps.max(), Some(4000));
+
+    let reading = read_dpi(&mut disp, 0x01, &mut cache).unwrap().unwrap();
+    assert_eq!(reading.current, 1600);
+    // Must NOT confuse dpiY (1200) with default_dpi
+    assert_eq!(reading.default, 1600);
+
+    let outcome = write_dpi(&mut disp, 0x01, &mut cache, 2000).unwrap();
+    assert_eq!(outcome, SetDpiOutcome::Confirmed { dpi: 2000 });
+    assert_eq!(state.lock().unwrap().3, 0x02);
 }
