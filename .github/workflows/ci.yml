@@ -8,6 +8,13 @@ on:
     branches: [main, rust-migration]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -27,14 +34,41 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            platform: linux
+            arch: x86_64
             target: x86_64-unknown-linux-gnu
             artifact: mxdpi-linux-x86_64
+            cross: false
+          - os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+            artifact: mxdpi-linux-arm64
+            cross: false
           - os: macos-latest
+            platform: macos
+            arch: arm64
             target: aarch64-apple-darwin
             artifact: mxdpi-macos-arm64
+            cross: false
+          - os: macos-latest
+            platform: macos
+            arch: x86_64
+            target: x86_64-apple-darwin
+            artifact: mxdpi-macos-x86_64
+            cross: true
           - os: windows-latest
+            platform: windows
+            arch: x86_64
             target: x86_64-pc-windows-msvc
             artifact: mxdpi-windows-x86_64
+            cross: false
+          - os: windows-11-arm
+            platform: windows
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+            artifact: mxdpi-windows-arm64
+            cross: false
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -43,68 +77,111 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.artifact }}
 
       - name: Install Linux system dependencies
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libudev-dev libusb-1.0-0-dev libxkbcommon-dev libwayland-dev libgl-dev libegl-dev
 
       - name: Clippy (default features)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --target ${{ matrix.target }} --all-targets -- -D warnings
 
       - name: Clippy (headless)
-        run: cargo clippy --no-default-features --all-targets -- -D warnings
+        run: cargo clippy --target ${{ matrix.target }} --no-default-features --all-targets -- -D warnings
 
       - name: Test (default features)
-        run: cargo test
+        if: matrix.cross == false
+        run: cargo test --target ${{ matrix.target }}
 
       - name: Test (headless)
-        run: cargo test --no-default-features
+        if: matrix.cross == false
+        run: cargo test --target ${{ matrix.target }} --no-default-features
 
       - name: Build headless release binary
-        run: cargo build --release --no-default-features
-
-      - name: Stage headless Linux binary
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          mkdir -p dist/${{ matrix.artifact }}
-          cp target/release/mxdpi dist/${{ matrix.artifact }}/mxdpi-headless
-
-      - name: Build full release binaries
-        run: cargo build --release
+        run: cargo build --release --target ${{ matrix.target }} --no-default-features
 
       - name: Package Linux artifacts
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.platform == 'linux'
         run: |
-          cp target/release/mxdpi dist/${{ matrix.artifact }}/mxdpi
-          cp packaging/linux/69-logitech-mxdpi.rules dist/${{ matrix.artifact }}/
-          cp README.md dist/${{ matrix.artifact }}/
-          (cd dist/${{ matrix.artifact }} && sha256sum * > SHA256SUMS.txt)
+          STAGE_DIR="stage/${{ matrix.artifact }}"
+          mkdir -p "$STAGE_DIR" "dist/${{ matrix.artifact }}"
+          cp "target/${{ matrix.target }}/release/mxdpi" "$STAGE_DIR/mxdpi-headless"
+          cargo build --release --target ${{ matrix.target }}
+          cp "target/${{ matrix.target }}/release/mxdpi" "$STAGE_DIR/mxdpi"
+          cp packaging/linux/69-logitech-mxdpi.rules "$STAGE_DIR/"
+          cp README.md "$STAGE_DIR/"
+          tar -C stage -czf "dist/${{ matrix.artifact }}/${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
+          rm -rf stage
 
       - name: Package macOS .app bundle
-        if: matrix.os == 'macos-latest'
+        if: matrix.platform == 'macos'
         run: |
           chmod +x packaging/macos/build_app.sh
-          ./packaging/macos/build_app.sh
-          mkdir -p dist/${{ matrix.artifact }}
+          ./packaging/macos/build_app.sh "${{ matrix.target }}"
+          mkdir -p "dist/${{ matrix.artifact }}"
           STAGE_DIR="$(mktemp -d)"
           cp -R "MX DPI Manager.app" "$STAGE_DIR/"
-          cp target/release/mxdpi "$STAGE_DIR/mxdpi-cli"
-          ditto -c -k --sequesterRsrc "$STAGE_DIR" "dist/${{ matrix.artifact }}/MX-DPI-Manager-macos-arm64.zip"
+          cp "target/${{ matrix.target }}/release/mxdpi" "$STAGE_DIR/mxdpi"
+          cp README.md "$STAGE_DIR/"
+          ditto -c -k --sequesterRsrc "$STAGE_DIR" "dist/${{ matrix.artifact }}/MX-DPI-Manager-macos-${{ matrix.arch }}.zip"
           rm -rf "$STAGE_DIR"
-          (cd dist/${{ matrix.artifact }} && shasum -a 256 "MX-DPI-Manager-macos-arm64.zip" > SHA256SUMS.txt)
 
       - name: Package Windows artifacts
-        if: matrix.os == 'windows-latest'
+        if: matrix.platform == 'windows'
         shell: pwsh
         run: |
-          ./packaging/windows/package.ps1 -OutDir "dist/${{ matrix.artifact }}"
+          ./packaging/windows/package.ps1 -OutDir "stage/${{ matrix.artifact }}" -Target "${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist/${{ matrix.artifact }}" | Out-Null
+          Compress-Archive -Path "stage/${{ matrix.artifact }}/*" -DestinationPath "dist/${{ matrix.artifact }}/${{ matrix.artifact }}.zip" -Force
+          Remove-Item -Recurse -Force stage
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
+
+  release:
+    needs: [check-fmt, test-and-package]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          echo "Tag version: $TAG_VERSION, Cargo.toml version: $CARGO_VERSION"
+          if [[ "$TAG_VERSION" != "$CARGO_VERSION"* ]]; then
+            echo "::warning::Tag version ($TAG_VERSION) does not start with Cargo.toml version ($CARGO_VERSION)"
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-artifacts
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            release-artifacts/*.tar.gz
+            release-artifacts/*.zip
+            release-artifacts/SHA256SUMS.txt

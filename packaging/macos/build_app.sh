@@ -12,14 +12,23 @@ RESOURCES_DIR="$CONTENTS/Resources"
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
 VERSION="${VERSION:-0.1.0}"
 
-echo "[*] Building release binary (mxdpi)..."
-cargo build --release --bin mxdpi
+TARGET="${1:-}"
+if [[ -n "$TARGET" ]]; then
+  CARGO_ARGS=(--release --bin mxdpi --target "$TARGET")
+  BIN_PATH="target/$TARGET/release/mxdpi"
+else
+  CARGO_ARGS=(--release --bin mxdpi)
+  BIN_PATH="target/release/mxdpi"
+fi
+
+echo "[*] Building release binary (mxdpi${TARGET:+ for $TARGET})..."
+cargo build "${CARGO_ARGS[@]}"
 
 echo "[*] Creating $APP_NAME (v$VERSION)..."
 rm -rf "$APP_NAME"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-cp target/release/mxdpi "$MACOS_DIR/mxdpi"
+cp "$BIN_PATH" "$MACOS_DIR/mxdpi"
 chmod +x "$MACOS_DIR/mxdpi"
 
 sed "s/__VERSION__/${VERSION}/g" packaging/macos/Info.plist.template > "$CONTENTS/Info.plist"
