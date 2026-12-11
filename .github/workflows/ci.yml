@@ -38,37 +38,26 @@ jobs:
             arch: x86_64
             target: x86_64-unknown-linux-gnu
             artifact: mxdpi-linux-x86_64
-            cross: false
           - os: ubuntu-24.04-arm
             platform: linux
             arch: arm64
             target: aarch64-unknown-linux-gnu
             artifact: mxdpi-linux-arm64
-            cross: false
           - os: macos-latest
             platform: macos
             arch: arm64
             target: aarch64-apple-darwin
-            artifact: mxdpi-macos-arm64
-            cross: false
-          - os: macos-latest
-            platform: macos
-            arch: x86_64
-            target: x86_64-apple-darwin
-            artifact: mxdpi-macos-x86_64
-            cross: true
+            artifact: mxdpi-macos
           - os: windows-latest
             platform: windows
             arch: x86_64
             target: x86_64-pc-windows-msvc
             artifact: mxdpi-windows-x86_64
-            cross: false
           - os: windows-11-arm
             platform: windows
             arch: arm64
             target: aarch64-pc-windows-msvc
             artifact: mxdpi-windows-arm64
-            cross: false
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -77,7 +66,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.platform == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -97,11 +86,9 @@ jobs:
         run: cargo clippy --target ${{ matrix.target }} --no-default-features --all-targets -- -D warnings
 
       - name: Test (default features)
-        if: matrix.cross == false
         run: cargo test --target ${{ matrix.target }}
 
       - name: Test (headless)
-        if: matrix.cross == false
         run: cargo test --target ${{ matrix.target }} --no-default-features
 
       - name: Build headless release binary
@@ -120,18 +107,29 @@ jobs:
           tar -C stage -czf "dist/${{ matrix.artifact }}/${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
           rm -rf stage
 
-      - name: Package macOS .app bundle
+      - name: Package macOS .app bundles (arm64 & x86_64)
         if: matrix.platform == 'macos'
         run: |
           chmod +x packaging/macos/build_app.sh
-          ./packaging/macos/build_app.sh "${{ matrix.target }}"
           mkdir -p "dist/${{ matrix.artifact }}"
-          STAGE_DIR="$(mktemp -d)"
-          cp -R "MX DPI Manager.app" "$STAGE_DIR/"
-          cp "target/${{ matrix.target }}/release/mxdpi" "$STAGE_DIR/mxdpi"
-          cp README.md "$STAGE_DIR/"
-          ditto -c -k --sequesterRsrc "$STAGE_DIR" "dist/${{ matrix.artifact }}/MX-DPI-Manager-macos-${{ matrix.arch }}.zip"
-          rm -rf "$STAGE_DIR"
+
+          package_macos_arch() {
+            local target="$1"
+            local arch="$2"
+            cargo clippy --target "$target" --all-targets -- -D warnings
+            cargo build --release --target "$target" --no-default-features
+            ./packaging/macos/build_app.sh "$target"
+            local stage_dir
+            stage_dir="$(mktemp -d)"
+            cp -R "MX DPI Manager.app" "$stage_dir/"
+            cp "target/$target/release/mxdpi" "$stage_dir/mxdpi"
+            cp README.md "$stage_dir/"
+            ditto -c -k --sequesterRsrc "$stage_dir" "dist/${{ matrix.artifact }}/MX-DPI-Manager-macos-${arch}.zip"
+            rm -rf "$stage_dir"
+          }
+
+          package_macos_arch aarch64-apple-darwin arm64
+          package_macos_arch x86_64-apple-darwin x86_64
 
       - name: Package Windows artifacts
         if: matrix.platform == 'windows'
