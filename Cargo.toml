@@ -1,6 +1,6 @@
 [package]
 name = "mx-dpi-manager"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.95"
 description = "Lightweight tray-first DPI manager and daemon for Logitech MX series mice via HID++ 2.0"

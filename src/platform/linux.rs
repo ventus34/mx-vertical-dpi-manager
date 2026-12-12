@@ -65,9 +65,13 @@ pub fn is_legacy_python_systemd(contents: &str) -> bool {
     })
 }
 
-fn run_systemctl(program: &Path, args: &[&str]) -> Result<Output, PlatformError> {
+fn systemctl_command() -> Command {
+    Command::new("systemctl")
+}
+
+fn run_systemctl(command: &dyn Fn() -> Command, args: &[&str]) -> Result<Output, PlatformError> {
     let invocation = format!("systemctl --user {}", args.join(" "));
-    let output = Command::new(program)
+    let output = command()
         .arg("--user")
         .args(args)
         .output()
@@ -98,20 +102,20 @@ fn read_unit(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-fn unit_enablement(program: &Path) -> Result<String, PlatformError> {
-    run_systemctl(program, &["is-enabled", LINUX_SYSTEMD_UNIT])
+fn unit_enablement(systemctl: &dyn Fn() -> Command) -> Result<String, PlatformError> {
+    run_systemctl(systemctl, &["is-enabled", LINUX_SYSTEMD_UNIT])
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn unit_is_active(program: &Path) -> bool {
-    run_systemctl(program, &["is-active", "--quiet", LINUX_SYSTEMD_UNIT]).is_ok()
+fn unit_is_active(systemctl: &dyn Fn() -> Command) -> bool {
+    run_systemctl(systemctl, &["is-active", "--quiet", LINUX_SYSTEMD_UNIT]).is_ok()
 }
 
 pub fn autostart_status() -> AutostartStatus {
-    autostart_status_at(&user_home_dir(), Path::new("systemctl"))
+    autostart_status_at(&user_home_dir(), &systemctl_command)
 }
 
-fn autostart_status_at(home: &Path, systemctl: &Path) -> AutostartStatus {
+fn autostart_status_at(home: &Path, systemctl: &dyn Fn() -> Command) -> AutostartStatus {
     let unit = systemd_unit_path_for(home);
     let desktop = desktop_autostart_path_for(home);
     let contents = read_unit(&unit).ok().flatten();
@@ -152,7 +156,7 @@ pub fn install_autostart(
         exe_path,
         headless,
         migrate_legacy,
-        Path::new("systemctl"),
+        &systemctl_command,
     )
 }
 
@@ -161,7 +165,7 @@ fn install_autostart_at(
     exe_path: &Path,
     headless: bool,
     migrate_legacy: bool,
-    systemctl: &Path,
+    systemctl: &dyn Fn() -> Command,
 ) -> Result<AutostartStatus, PlatformError> {
     let unit = systemd_unit_path_for(home);
     let desktop = desktop_autostart_path_for(home);
@@ -196,7 +200,7 @@ fn install_systemd_unit(
     unit: &Path,
     desktop: &Path,
     exe_path: &Path,
-    systemctl: &Path,
+    systemctl: &dyn Fn() -> Command,
     previous_unit: Option<String>,
     migrate_legacy: bool,
 ) -> Result<(), PlatformError> {
@@ -347,7 +351,6 @@ mod tests {
     #[cfg(unix)]
     mod install {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::{SystemTime, UNIX_EPOCH};
 
         const LEGACY: &str = "ExecStart=/usr/bin/python3 /opt/mx_dpi.py daemon";
@@ -369,11 +372,15 @@ mod tests {
                 Self(path)
             }
 
-            fn mock_systemctl(&self, script: &str) -> PathBuf {
-                let path = self.0.join("systemctl");
-                fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-                path
+            fn mock_systemctl(&self, script: &str) -> impl Fn() -> Command + use<> {
+                let name = self.0.join("systemctl");
+                let script = script.to_owned();
+                // Run the fixture through the shell without creating an executable file.
+                move || {
+                    let mut command = Command::new("/bin/sh");
+                    command.arg("-c").arg(&script).arg(&name);
+                    command
+                }
             }
         }
 
