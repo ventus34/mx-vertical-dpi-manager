@@ -4,6 +4,14 @@ A lightweight, tray-first, cross-platform utility for managing mouse DPI and top
 
 ---
 
+## macOS Screenshots
+
+| Menu bar | Settings |
+| :---: | :---: |
+| <img src="docs/screenshots/macos-menu-bar.png" alt="MX DPI Manager menu with the 1200 DPI preset selected" width="245"> | <img src="docs/screenshots/macos-settings.png" alt="MX DPI Manager settings showing battery status, DPI presets, and startup options" width="370"> |
+
+---
+
 ## Why Rust?
 
 - **Single native binary:** Compiles down to a small self-contained executable with no Python or external runtime dependencies.
