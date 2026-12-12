@@ -8,6 +8,7 @@ use crate::hidpp::features::dpi::SetDpiOutcome;
 #[derive(Debug, Clone)]
 pub enum Command {
     SetDpi { dpi: u16, persist: bool },
+    SaveStartupDpi(u16),
     CyclePreset,
     UpdatePresets(Vec<u16>),
     SetButtonCycle(bool),

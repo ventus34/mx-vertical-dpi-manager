@@ -38,6 +38,7 @@ pub enum IpcError {
 pub enum IpcRequest {
     Status,
     SetDpi { dpi: u16, persist: bool },
+    SaveStartupDpi(u16),
     CyclePreset,
     UpdatePresets(Vec<u16>),
     SetButtonCycle(bool),
@@ -141,6 +142,7 @@ fn dispatch_ipc_request(
     let command = match req {
         IpcRequest::Status => Command::GetSnapshot,
         IpcRequest::SetDpi { dpi, persist } => Command::SetDpi { dpi, persist },
+        IpcRequest::SaveStartupDpi(dpi) => Command::SaveStartupDpi(dpi),
         IpcRequest::CyclePreset => Command::CyclePreset,
         IpcRequest::UpdatePresets(p) => Command::UpdatePresets(p),
         IpcRequest::SetButtonCycle(b) => Command::SetButtonCycle(b),

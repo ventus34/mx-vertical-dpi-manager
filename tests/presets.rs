@@ -1,10 +1,11 @@
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mx_dpi_manager::config::{
-    AppConfig, ConfigLoadStatus, ConfigStore, DEFAULT_DPI, load_config_from, parse_presets_csv,
-    validate_and_normalize_presets,
+    AppConfig, ConfigError, ConfigLoadStatus, ConfigStore, DEFAULT_DPI, load_config_from,
+    parse_presets_csv, validate_and_normalize_presets,
 };
 use mx_dpi_manager::controller::presets::next_preset;
 
@@ -103,6 +104,52 @@ fn corrupt_json_is_backed_up_and_never_overwritten() {
     }
     // Original file was NOT silently overwritten
     assert_eq!(fs::read_to_string(&path).unwrap(), raw_corrupt);
+}
+
+#[test]
+fn failed_config_read_prevents_saving_defaults_over_an_existing_file() {
+    let tmp = TempDir::new("unreadable_config");
+    let path = tmp.path("config.json");
+    fs::create_dir(&path).unwrap();
+    let mut store = ConfigStore::open_at(path.clone());
+    assert_eq!(*store.load_status(), ConfigLoadStatus::ReadFailed);
+    assert!(store.load_warning().is_some());
+
+    fs::remove_dir(&path).unwrap();
+    let original = r#"{"schema_version":1,"current_dpi":1100,"presets":[1100,1500,1700]}"#;
+    fs::write(&path, original).unwrap();
+    assert!(matches!(
+        store.set_current_dpi(1800, true),
+        Err(ConfigError::UnreadableConfig(config_path)) if config_path == path
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    let mut reopened = ConfigStore::open_at(path);
+    reopened.set_current_dpi(1800, true).unwrap();
+    assert_eq!(reopened.get().presets, [1100, 1500, 1700]);
+}
+
+#[test]
+fn diagnostics_json_sends_config_warnings_to_stderr() {
+    let tmp = TempDir::new("diagnostics_json");
+    let path = tmp.path("config.json");
+    fs::write(&path, "{invalid").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_mxdpi"))
+        .args(["diagnostics", "--json"])
+        .env("MXDPI_STATE_DIR", &tmp.0)
+        .env("MXDPI_CONFIG", path)
+        .env("RUST_LOG", "warn")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["config_warning"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid JSON")
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid JSON"));
 }
 
 #[test]

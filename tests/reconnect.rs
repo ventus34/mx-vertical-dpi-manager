@@ -65,6 +65,7 @@ struct HardwareSim {
     current_dpi: u16,
     default_dpi: u16,
     divert_flags: u8,
+    divert_writes: usize,
     reject_dpi: Option<u16>,
     force_readback_dpi: Option<u16>,
     set_dpi_calls: Vec<u16>,
@@ -167,8 +168,16 @@ fn make_mouse_transport(
                         &[cid_b[0], cid_b[1], 0x00, 0x53, 0x20, 0x00, 0x00, 0x00, 0x00],
                     )));
                 }
+                0x02 => reads.push_back(Ok(reply(
+                    dev_idx,
+                    0x05,
+                    0x02,
+                    sw_id,
+                    &[req[4], req[5], s.divert_flags & 0x01],
+                ))),
                 0x03 => {
                     s.divert_flags = req[6];
+                    s.divert_writes += 1;
                     reads.push_back(Ok(reply(dev_idx, 0x05, 0x03, sw_id, &req[4..9])));
                 }
                 _ => {}
@@ -410,23 +419,17 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
     assert!(worker.step_nonblocking());
     let _ = set_rx2.recv().unwrap();
 
-    // 6. Coalescing: queue 1000, 1200, 1600 -> only 1600 is sent to hardware!
+    // Consecutive tray requests without replies coalesce to the last selection.
     hw.lock().unwrap().set_dpi_calls.clear();
-    let mut rxs = Vec::new();
     for dpi in [1000, 1200, 1600] {
-        let (tx, rx) = mpsc::channel();
-        rxs.push(rx);
         cmd_tx
             .send(CommandRequest {
                 command: Command::SetDpi { dpi, persist: true },
-                reply: Some(tx),
+                reply: None,
             })
             .unwrap();
     }
     assert!(worker.step_nonblocking());
-    for rx in rxs {
-        let _ = rx.recv().unwrap();
-    }
     assert_eq!(hw.lock().unwrap().set_dpi_calls, vec![1600]);
 
     // 7. Disconnect -> Reconnecting -> Reconnect restores 1600
@@ -579,6 +582,13 @@ fn protocol_v1_offline_triggers_reconnect_and_rediverts_at_matching_dpi() {
                             &[cid_b[0], cid_b[1], 0x00, 0x53, 0x20, 0x00, 0x00, 0x00, 0x00],
                         )));
                     }
+                    0x02 => reads.push_back(Ok(reply(
+                        dev_idx,
+                        0x05,
+                        0x02,
+                        sw_id,
+                        &[req[4], req[5], s.divert_flags & 0x01],
+                    ))),
                     0x03 => {
                         s.divert_flags = req[6];
                         reads.push_back(Ok(reply(dev_idx, 0x05, 0x03, sw_id, &req[4..9])));
@@ -790,6 +800,7 @@ type TestWorker = HidWorker<MockEnumerator, MockTransport, FakeClock>;
 
 struct ConnectedWorker {
     temp: TempDir,
+    clock: FakeClock,
     worker: TestWorker,
     commands: mpsc::Sender<CommandRequest>,
     hardware: Arc<Mutex<HardwareSim>>,
@@ -826,7 +837,7 @@ impl ConnectedWorker {
         });
         let (commands, rx) = mpsc::channel();
         let config = ConfigStore::open_at(temp.path("config.json"));
-        let mut worker = HidWorker::new(enumerator, clock, config, rx, None, options);
+        let mut worker = HidWorker::new(enumerator, clock.clone(), config, rx, None, options);
         assert!(worker.step_nonblocking());
         assert_eq!(
             worker.snapshot().connection_state,
@@ -834,6 +845,7 @@ impl ConnectedWorker {
         );
         Self {
             temp,
+            clock,
             worker,
             commands,
             hardware,
@@ -855,6 +867,90 @@ impl ConnectedWorker {
     fn saved_config(&self) -> ConfigStore {
         ConfigStore::open_at(self.temp.path("config.json"))
     }
+}
+
+#[test]
+fn queued_dpi_requests_keep_their_own_replies_and_persistence() {
+    let mut device = ConnectedWorker::new("queued_dpi_replies", WorkerOptions::default());
+    let requests = [(1800, true), (2400, false)];
+    let mut replies = Vec::new();
+    for (dpi, persist) in requests {
+        let (reply, response) = mpsc::channel();
+        device
+            .commands
+            .send(CommandRequest {
+                command: Command::SetDpi { dpi, persist },
+                reply: Some(reply),
+            })
+            .unwrap();
+        replies.push(response);
+    }
+
+    assert!(device.worker.step_nonblocking());
+    for ((dpi, _), reply) in requests.into_iter().zip(replies) {
+        let CommandOutcome::DpiApplied { outcome, snapshot } = reply.try_recv().unwrap() else {
+            panic!("expected confirmation for {dpi} DPI");
+        };
+        assert_eq!(outcome, SetDpiOutcome::Confirmed { dpi });
+        assert_eq!(snapshot.desired_dpi, dpi);
+    }
+    assert_eq!(device.hardware.lock().unwrap().set_dpi_calls, [1800, 2400]);
+    assert_eq!(device.saved_config().get().current_dpi, 1800);
+}
+
+#[test]
+fn polling_restores_button_diversion_at_unchanged_dpi_with_auto_restore_off() {
+    let mut device = ConnectedWorker::new("wake_at_same_dpi", WorkerOptions::default());
+    assert!(matches!(
+        device.command(Command::SetAutoRestore(false)),
+        CommandOutcome::Ack(_)
+    ));
+    device.hardware.lock().unwrap().divert_flags = 0;
+    for _ in 0..2 {
+        device.clock.advance(Duration::from_secs(3));
+        assert!(device.worker.step_nonblocking());
+    }
+    let hardware = device.hardware.lock().unwrap();
+    assert_eq!(hardware.current_dpi, 1400);
+    assert!(hardware.set_dpi_calls.is_empty());
+    assert_eq!(hardware.divert_flags, 0x03);
+    assert_eq!(
+        hardware.divert_writes, 2,
+        "one write on connect and one after reset"
+    );
+}
+
+#[test]
+fn unsupported_saved_dpi_is_never_written_automatically() {
+    let mut device = ConnectedWorker::new(
+        "unsupported_saved_dpi",
+        WorkerOptions {
+            override_dpi: Some(1425),
+            ..WorkerOptions::default()
+        },
+    );
+    for _ in 0..2 {
+        device.clock.advance(Duration::from_secs(3));
+        assert!(device.worker.step_nonblocking());
+    }
+    assert!(matches!(
+        &device.worker.snapshot().dpi_sync_state,
+        DpiSyncState::Error(message) if message.contains("DPI 1425 is not supported")
+    ));
+    assert!(device.hardware.lock().unwrap().set_dpi_calls.is_empty());
+    assert_eq!(device.saved_config().get().current_dpi, 1425);
+
+    assert!(matches!(
+        device.command(Command::SetDpi {
+            dpi: 1800,
+            persist: true
+        }),
+        CommandOutcome::DpiApplied {
+            outcome: SetDpiOutcome::Confirmed { dpi: 1800 },
+            ..
+        }
+    ));
+    assert_eq!(device.saved_config().get().current_dpi, 1800);
 }
 
 #[test]

@@ -83,7 +83,7 @@ pub enum SubCommand {
         /// Install headless daemon autostart instead of tray mode
         #[arg(long)]
         headless: bool,
-        /// Persist target DPI before installing
+        /// Save the DPI to use on the next engine start
         #[arg(long)]
         dpi: Option<u16>,
         /// Remove legacy Python startup entries during installation
@@ -413,15 +413,8 @@ fn run_set(dpi: u16, persist: bool) -> u8 {
         return 1;
     };
 
-    if let Some(ref caps) = dev.dpi_capabilities
-        && !caps.contains(dpi)
-    {
-        eprintln!(
-            "Error: DPI {dpi} is not supported by {} (range {}..={}).",
-            dev.name,
-            caps.min().unwrap_or(0),
-            caps.max().unwrap_or(0)
-        );
+    if let Err(error) = dev.check_dpi_support(dpi) {
+        eprintln!("Error: {error}");
         return 2;
     }
 
@@ -579,8 +572,7 @@ fn run_install(headless: bool, dpi: Option<u16>, migrate_legacy: bool) -> u8 {
             eprintln!("Error: {e}");
             return 2;
         }
-        let mut store = ConfigStore::open_default();
-        if let Err(e) = store.set_current_dpi(d, true) {
+        if let Err(e) = save_startup_dpi(d) {
             eprintln!("Error saving config: {e}");
             return 1;
         }
@@ -607,6 +599,24 @@ fn run_install(headless: bool, dpi: Option<u16>, migrate_legacy: bool) -> u8 {
             eprintln!("Error installing autostart: {e}");
             1
         }
+    }
+}
+
+fn save_startup_dpi(dpi: u16) -> Result<(), String> {
+    let state_dir = default_state_dir();
+    match InstanceLock::try_acquire(&state_dir) {
+        Ok(_lock) => ConfigStore::open_default()
+            .set_current_dpi(dpi, true)
+            .map_err(|e| e.to_string()),
+        Err(InstanceError::AlreadyRunning(_)) => {
+            match send_ipc_request(&state_dir, &IpcRequest::SaveStartupDpi(dpi)) {
+                Ok(IpcResponse::Snapshot(_)) => Ok(()),
+                Ok(IpcResponse::Error(error)) => Err(error),
+                Ok(_) => Err("unexpected response while saving startup DPI".into()),
+                Err(error) => Err(format!("Cannot save through the running engine. {error}")),
+            }
+        }
+        Err(error) => Err(error.to_string()),
     }
 }
 

@@ -5,7 +5,6 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::hidpp::HidppError;
 use crate::hidpp::features::battery::{self, BatteryInfo};
 use crate::hidpp::features::controls::{self, ControlInfo, DivertedButtonTracker};
 use crate::hidpp::features::device_name;
@@ -17,6 +16,7 @@ use crate::hidpp::packet::{
 use crate::hidpp::transport::{
     Clock, HidTransport, TransportDispatcher, TransportId, UnsolicitedEvent,
 };
+use crate::hidpp::{Hidpp20ErrorCode, HidppError};
 
 /// How a logical HID++ device is connected to the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +50,7 @@ pub struct LogicalDevice {
     pub controls: Vec<ControlInfo>,
     pub diverted_cids: Vec<u16>,
     pub button_tracker: DivertedButtonTracker,
+    unconfirmed_diversions: Vec<u16>,
 }
 
 impl LogicalDevice {
@@ -72,12 +73,14 @@ impl LogicalDevice {
             controls: Vec::new(),
             diverted_cids: Vec::new(),
             button_tracker: DivertedButtonTracker::default(),
+            unconfirmed_diversions: Vec::new(),
         }
     }
 
     pub fn invalidate_session_caches(&mut self) {
         self.feature_cache.clear();
         self.diverted_cids.clear();
+        self.unconfirmed_diversions.clear();
         self.button_tracker.reset();
     }
 
@@ -125,41 +128,115 @@ impl LogicalDevice {
         dpi::write_dpi(disp, self.device_index, &mut self.feature_cache, dpi_val)
     }
 
+    pub fn check_dpi_support(&self, dpi: u16) -> Result<(), String> {
+        if let Some(ref caps) = self.dpi_capabilities
+            && !caps.contains(dpi)
+        {
+            return Err(format!(
+                "DPI {dpi} is not supported by {} (range {}..={})",
+                self.name,
+                caps.min().unwrap_or(0),
+                caps.max().unwrap_or(0)
+            ));
+        }
+        Ok(())
+    }
+
     /// Discover supported controls and divert only verified divertable top buttons (`0x00FD`, `0x00D7`).
     pub fn set_top_buttons_diverted<T: HidTransport, C: Clock>(
         &mut self,
         disp: &mut TransportDispatcher<T, C>,
         divert: bool,
     ) -> Result<Vec<u16>, HidppError> {
-        if self.controls.is_empty() {
-            self.controls =
-                controls::discover_controls(disp, self.device_index, &mut self.feature_cache)?;
-        }
+        self.update_top_buttons(disp, divert, false)?;
+        Ok(self.diverted_cids.clone())
+    }
 
-        let candidates = controls::select_divertable_top_buttons(&self.controls);
-        if candidates.is_empty() {
-            self.diverted_cids.clear();
-            return Ok(Vec::new());
-        }
+    /// Check the current hardware flags so a HID++ reset can be detected independently of DPI.
+    pub(crate) fn reconcile_top_buttons<T: HidTransport, C: Clock>(
+        &mut self,
+        disp: &mut TransportDispatcher<T, C>,
+        divert: bool,
+    ) -> Result<(), HidppError> {
+        self.update_top_buttons(disp, divert, true)
+    }
 
-        let mut updated = Vec::new();
+    fn update_top_buttons<T: HidTransport, C: Clock>(
+        &mut self,
+        disp: &mut TransportDispatcher<T, C>,
+        divert: bool,
+        check_hardware: bool,
+    ) -> Result<(), HidppError> {
+        let candidates = if divert {
+            if self.controls.is_empty() {
+                self.controls =
+                    controls::discover_controls(disp, self.device_index, &mut self.feature_cache)?;
+            }
+            controls::select_divertable_top_buttons(&self.controls)
+        } else {
+            self.button_tracker.reset();
+            self.diverted_cids
+                .iter()
+                .chain(&self.unconfirmed_diversions)
+                .copied()
+                .collect()
+        };
+
+        let mut first_error = None;
         for cid in candidates {
-            controls::set_cid_divert(
-                disp,
-                self.device_index,
-                &mut self.feature_cache,
-                cid,
-                divert,
-            )?;
-            if divert {
-                updated.push(cid);
+            if divert && check_hardware {
+                match controls::get_cid_divert(
+                    disp,
+                    self.device_index,
+                    &mut self.feature_cache,
+                    cid,
+                ) {
+                    Ok(diverted) => {
+                        self.record_diversion(cid, diverted);
+                        if diverted {
+                            continue;
+                        }
+                    }
+                    Err(HidppError::ProtocolV2 {
+                        code: Hidpp20ErrorCode::InvalidFunctionId | Hidpp20ErrorCode::Unsupported,
+                        ..
+                    }) => {}
+                    Err(error @ HidppError::Disconnected(_)) => return Err(error),
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                }
+            }
+
+            if divert
+                && !self.diverted_cids.contains(&cid)
+                && !self.unconfirmed_diversions.contains(&cid)
+            {
+                // The device can apply the write even if its acknowledgement is lost.
+                self.unconfirmed_diversions.push(cid);
+            }
+            match self.set_cid_divert(disp, cid, divert) {
+                Ok(()) => self.record_diversion(cid, divert),
+                Err(error @ HidppError::Disconnected(_)) => return Err(error),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
-        self.diverted_cids = updated.clone();
-        if !divert {
-            self.button_tracker.reset();
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn record_diversion(&mut self, cid: u16, diverted: bool) {
+        self.unconfirmed_diversions.retain(|&entry| entry != cid);
+        if diverted {
+            if !self.diverted_cids.contains(&cid) {
+                self.diverted_cids.push(cid);
+            }
+        } else {
+            self.diverted_cids.retain(|&entry| entry != cid);
+            self.button_tracker.forget(cid);
         }
-        Ok(updated)
     }
 
     /// Directly divert or undivert a specific CID (primarily for low-level tests or cleanup).
@@ -183,17 +260,7 @@ impl LogicalDevice {
         &mut self,
         disp: &mut TransportDispatcher<T, C>,
     ) {
-        let cids: Vec<u16> = std::mem::take(&mut self.diverted_cids);
-        for cid in cids {
-            let _ = controls::set_cid_divert(
-                disp,
-                self.device_index,
-                &mut self.feature_cache,
-                cid,
-                false,
-            );
-        }
-        self.button_tracker.reset();
+        let _ = self.update_top_buttons(disp, false, false);
     }
 
     /// Cached feature index for `0x1B04`, if discovered.

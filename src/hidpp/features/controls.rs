@@ -98,6 +98,37 @@ pub fn select_divertable_top_buttons(controls: &[ControlInfo]) -> Vec<u16> {
         .collect()
 }
 
+/// Read the temporary diversion flag with `0x1B04` Fn 2 (`getCidReporting`).
+pub fn get_cid_divert<T: HidTransport, C: Clock>(
+    dispatcher: &mut TransportDispatcher<T, C>,
+    device_index: u8,
+    cache: &mut HashMap<u16, u8>,
+    cid: u16,
+) -> Result<bool, HidppError> {
+    let Some(feat_idx) =
+        resolve_feature_index(dispatcher, device_index, cache, FEATURE_REPROG_CONTROLS_V4)?
+    else {
+        return Err(HidppError::UnsupportedFeature(FEATURE_REPROG_CONTROLS_V4));
+    };
+
+    let cid_bytes = cid.to_be_bytes();
+    let response = dispatcher.send_request(
+        device_index,
+        feat_idx,
+        0x02,
+        &cid_bytes,
+        DEFAULT_REQUEST_TIMEOUT,
+    )?;
+    let params = response.as_slice();
+    if params.len() < 3 || params[..2] != cid_bytes {
+        return Err(HidppError::MalformedPayload(
+            "getCidReporting response does not match the requested control".into(),
+        ));
+    }
+
+    Ok(params[2] & DIVERT_FLAG != 0)
+}
+
 /// Enable or disable software diversion via `0x1B04` Fn 3 (`setCidReporting`) with `dvalid` set.
 pub fn set_cid_divert<T: HidTransport, C: Clock>(
     dispatcher: &mut TransportDispatcher<T, C>,
@@ -143,6 +174,10 @@ impl DivertedButtonTracker {
 
     pub fn pressed_cids(&self) -> &[u16] {
         &self.pressed_cids
+    }
+
+    pub(in crate::hidpp) fn forget(&mut self, cid: u16) {
+        self.pressed_cids.retain(|&pressed| pressed != cid);
     }
 
     /// Process a `0x1B04` notification payload (`params[0..8]` = up to 4 big-endian `u16` CIDs).

@@ -99,6 +99,7 @@ impl TransportEnumerator<MockTransport> for SingleMockEnumerator {
     fn open_transport(&self, id: &TransportId) -> Result<MockTransport, HidppError> {
         let mut m = MockTransport::new(id.path.clone(), id.product_id).with_id(id.clone());
         let dpi_arc = self.dpi.clone();
+        let mut diverted = false;
         m.set_responder(move |req, reads| {
             let dev_idx = req[1];
             let feat_idx = req[2];
@@ -174,7 +175,17 @@ impl TransportEnumerator<MockTransport> for SingleMockEnumerator {
                             &[cid[0], cid[1], 0x00, 0x53, 0x20, 0x00, 0x00, 0x00, 0x00],
                         )));
                     }
-                    0x03 => reads.push_back(Ok(reply(dev_idx, 0x05, 0x03, sw_id, &req[4..9]))),
+                    0x02 => reads.push_back(Ok(reply(
+                        dev_idx,
+                        0x05,
+                        0x02,
+                        sw_id,
+                        &[req[4], req[5], u8::from(diverted)],
+                    ))),
+                    0x03 => {
+                        diverted = req[6] & 0x01 != 0;
+                        reads.push_back(Ok(reply(dev_idx, 0x05, 0x03, sw_id, &req[4..9])));
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -193,7 +204,8 @@ fn ipc_client_talks_to_running_mock_engine_and_shuts_down() {
     ));
 
     let _lock = InstanceLock::try_acquire(tmp.path()).unwrap();
-    let cfg_store = ConfigStore::open_at(tmp.path().join("config.json"));
+    let config_path = tmp.path().join("config.json");
+    let cfg_store = ConfigStore::open_at(config_path.clone());
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let ipc = IpcServer::start(tmp.path(), cmd_tx, None).unwrap();
 
@@ -246,6 +258,21 @@ fn ipc_client_talks_to_running_mock_engine_and_shuts_down() {
         "mock worker did not reach Connected state; last_resp={last_resp:?}, sock={:?}",
         mx_dpi_manager::ipc::unix_socket_path(tmp.path())
     );
+
+    let saved = send_ipc_request(tmp.path(), &IpcRequest::SaveStartupDpi(1600)).unwrap();
+    let IpcResponse::Snapshot(snapshot) = saved else {
+        panic!("unexpected startup DPI response {saved:?}");
+    };
+    assert_eq!(snapshot.config.current_dpi, 1600);
+    assert_eq!(snapshot.desired_dpi, 1400);
+    assert_eq!(*dpi_state.lock().unwrap(), 1400);
+
+    let preference =
+        send_ipc_request(tmp.path(), &IpcRequest::SetShowNotifications(false)).unwrap();
+    assert!(matches!(preference, IpcResponse::Snapshot(_)));
+    let saved = ConfigStore::open_at(config_path);
+    assert_eq!(saved.get().current_dpi, 1600);
+    assert!(!saved.get().show_notifications);
 
     // Set DPI via IPC
     match send_ipc_request(

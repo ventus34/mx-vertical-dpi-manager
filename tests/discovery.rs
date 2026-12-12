@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use mx_dpi_manager::hidpp::HidppError;
+use mx_dpi_manager::hidpp::device::{ConnectionKind, LogicalDevice};
 use mx_dpi_manager::hidpp::discovery::mock::MockEnumerator;
 use mx_dpi_manager::hidpp::discovery::{
     TransportPool, deduplicate_candidate_transports, discover_devices, is_candidate_hid_interface,
@@ -20,7 +21,7 @@ use mx_dpi_manager::hidpp::packet::{
     FEATURE_UNIFIED_BATTERY, REPORT_LONG,
 };
 use mx_dpi_manager::hidpp::transport::mock::{FakeClock, MockTransport};
-use mx_dpi_manager::hidpp::transport::{TransportDispatcher, TransportId};
+use mx_dpi_manager::hidpp::transport::{HidTransport, TransportDispatcher, TransportId};
 
 fn reply(dev_idx: u8, feat_idx: u8, fn_id: u8, sw_id: u8, params: &[u8]) -> Vec<u8> {
     let mut pkt = vec![0u8; 20];
@@ -43,6 +44,66 @@ fn error_v2(dev_idx: u8, feat_idx: u8, fn_id: u8, sw_id: u8, code: u8) -> Vec<u8
     pkt[4] = ((fn_id & 0x0F) << 4) | (sw_id & 0x0F);
     pkt[5] = code;
     pkt
+}
+
+#[test]
+fn cleanup_releases_buttons_after_a_partial_diversion_failure() {
+    let clock = FakeClock::new();
+    let mut transport = MockTransport::new("mock-buttons", 0xB020).with_clock(clock.clone());
+    let mut device = LogicalDevice::new(
+        transport.id().clone(),
+        0xFF,
+        "Mock MX mouse".into(),
+        ConnectionKind::Bluetooth,
+        true,
+        HashMap::from([(FEATURE_REPROG_CONTROLS_V4, 5)]),
+    );
+    for (index, cid) in [CID_TOP_BUTTON_DPI, CID_TOP_BUTTON_ALT]
+        .into_iter()
+        .enumerate()
+    {
+        device.controls.push(ControlInfo {
+            index: index as u8,
+            cid,
+            task_id: 0,
+            flags: FLAG_DIVERTABLE,
+            pos: 0,
+            group: 0,
+            group_mask: 0,
+        });
+    }
+
+    transport.set_responder(|req, reads| {
+        let cid = u16::from_be_bytes([req[4], req[5]]);
+        if cid == CID_TOP_BUTTON_ALT && req[6] == 0x03 {
+            return; // Simulate a lost acknowledgement for the second write.
+        }
+        reads.push_back(Ok(reply(req[1], 5, 3, req[3] & 0x0F, &req[4..9])));
+    });
+    let mut dispatcher = TransportDispatcher::with_clock(transport, clock);
+    assert!(matches!(
+        device.set_top_buttons_diverted(&mut dispatcher, true),
+        Err(HidppError::Timeout { .. })
+    ));
+    assert_eq!(device.diverted_cids, [CID_TOP_BUTTON_DPI]);
+
+    device.release_diverted_controls(&mut dispatcher);
+    assert!(device.diverted_cids.is_empty());
+    let writes: Vec<_> = dispatcher
+        .transport()
+        .written_output
+        .iter()
+        .map(|report| (u16::from_be_bytes([report[4], report[5]]), report[6]))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            (CID_TOP_BUTTON_DPI, 0x03),
+            (CID_TOP_BUTTON_ALT, 0x03),
+            (CID_TOP_BUTTON_DPI, 0x02),
+            (CID_TOP_BUTTON_ALT, 0x02),
+        ]
+    );
 }
 
 #[derive(Clone)]

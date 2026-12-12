@@ -70,6 +70,7 @@ where
     event_tx: Option<Sender<EngineEvent>>,
     options: WorkerOptions,
     dpi_persist_error: Option<String>,
+    button_divert_error: Option<String>,
     last_reconcile: Instant,
     last_battery_poll: Instant,
     next_reconnect_at: Option<Instant>,
@@ -127,6 +128,7 @@ where
             event_tx,
             options,
             dpi_persist_error,
+            button_divert_error: None,
             last_reconcile: now,
             last_battery_poll: now,
             next_reconnect_at: None,
@@ -161,6 +163,13 @@ where
         Self::layer_overrides(self.config_store.get().clone(), &self.options)
     }
 
+    fn persistent_warning(&self) -> Option<String> {
+        self.dpi_persist_error
+            .clone()
+            .or_else(|| self.button_divert_error.clone())
+            .or_else(|| self.config_store.load_warning().map(str::to_string))
+    }
+
     fn emit(&self, event: EngineEvent) {
         if let Some(ref tx) = self.event_tx {
             let _ = tx.send(event);
@@ -176,7 +185,7 @@ where
     /// Execute one non-blocking iteration of the worker state machine.
     /// Returns `false` once `Command::Shutdown` has been processed.
     pub fn step_nonblocking(&mut self) -> bool {
-        if !self.process_pending_commands() {
+        if !self.process_pending_commands(None) {
             return false;
         }
 
@@ -204,7 +213,7 @@ where
                 if !wait.is_zero() {
                     match self.cmd_rx.recv_timeout(wait) {
                         Ok(req) => {
-                            if !self.handle_single_command_with_coalescing(req) {
+                            if !self.process_pending_commands(Some(req)) {
                                 break;
                             }
                         }
@@ -219,93 +228,65 @@ where
         }
     }
 
-    fn process_pending_commands(&mut self) -> bool {
-        let mut pending_set_dpi: Option<(u16, bool, Vec<Sender<CommandOutcome>>)> = None;
+    fn process_pending_commands(&mut self, mut first: Option<CommandRequest>) -> bool {
+        let mut pending_set_dpi: Option<(u16, bool)> = None;
 
         loop {
-            match self.cmd_rx.try_recv() {
-                Ok(req) => {
-                    if !self.dispatch_queued_request(req, &mut pending_set_dpi) {
-                        // Flush any coalesced SetDpi? No, shutting down takes priority.
-                        if let Some((_, _, replies)) = pending_set_dpi.take() {
-                            for tx in replies {
-                                let _ =
-                                    tx.send(CommandOutcome::Error("engine shutting down".into()));
-                            }
-                        }
-                        return false;
-                    }
-                }
+            let req = match first.take().map_or_else(|| self.cmd_rx.try_recv(), Ok) {
+                Ok(req) => req,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.shutdown_cleanup();
                     return false;
                 }
-            }
-        }
-
-        if let Some((dpi, persist, replies)) = pending_set_dpi {
-            let outcome = self.apply_manual_dpi(dpi, persist);
-            for tx in replies {
-                let _ = tx.send(outcome.clone());
-            }
-        }
-
-        true
-    }
-
-    fn handle_single_command_with_coalescing(&mut self, first: CommandRequest) -> bool {
-        let mut pending_set_dpi: Option<(u16, bool, Vec<Sender<CommandOutcome>>)> = None;
-        if !self.dispatch_queued_request(first, &mut pending_set_dpi) {
-            return false;
-        }
-        while let Ok(req) = self.cmd_rx.try_recv() {
-            if !self.dispatch_queued_request(req, &mut pending_set_dpi) {
-                return false;
-            }
-        }
-        if let Some((dpi, persist, replies)) = pending_set_dpi {
-            let outcome = self.apply_manual_dpi(dpi, persist);
-            for tx in replies {
-                let _ = tx.send(outcome.clone());
-            }
-        }
-        true
-    }
-
-    fn dispatch_queued_request(
-        &mut self,
-        req: CommandRequest,
-        pending_set_dpi: &mut Option<(u16, bool, Vec<Sender<CommandOutcome>>)>,
-    ) -> bool {
-        match req.command {
-            Command::SetDpi { dpi, persist } => {
-                let mut waiters = pending_set_dpi
-                    .take()
-                    .map(|(_, _, w)| w)
-                    .unwrap_or_default();
-                if let Some(reply) = req.reply {
-                    waiters.push(reply);
+            };
+            match req {
+                CommandRequest {
+                    command: Command::SetDpi { dpi, persist },
+                    reply: None,
+                } => {
+                    // Coalesce consecutive tray selections that have the same persistence policy.
+                    if let Some((previous, policy)) = pending_set_dpi
+                        && policy != persist
+                    {
+                        let _ = self.apply_manual_dpi(previous, policy);
+                    }
+                    pending_set_dpi = Some((dpi, persist));
                 }
-                *pending_set_dpi = Some((dpi, persist, waiters));
-                true
-            }
-            other => {
-                // Preserve command ordering: flush coalesced SetDpi before other commands
-                if let Some((dpi, persist, replies)) = pending_set_dpi.take() {
-                    let outcome = self.apply_manual_dpi(dpi, persist);
-                    for tx in replies {
-                        let _ = tx.send(outcome.clone());
+                CommandRequest { command, reply } => {
+                    if let Some((dpi, persist)) = pending_set_dpi.take() {
+                        let _ = self.apply_manual_dpi(dpi, persist);
+                    }
+                    if !self.execute_command(command, reply) {
+                        return false;
                     }
                 }
-                self.execute_command(other, req.reply)
             }
         }
+
+        if let Some((dpi, persist)) = pending_set_dpi {
+            let _ = self.apply_manual_dpi(dpi, persist);
+        }
+        true
     }
 
     fn execute_command(&mut self, cmd: Command, reply: Option<Sender<CommandOutcome>>) -> bool {
         let outcome = match cmd {
             Command::SetDpi { dpi, persist } => self.apply_manual_dpi(dpi, persist),
+            Command::SaveStartupDpi(dpi) => match self.config_store.set_current_dpi(dpi, true) {
+                Ok(()) => {
+                    if self.snapshot.desired_dpi == dpi && self.dpi_persist_error.is_some() {
+                        let previous_error = self.dpi_persist_error.take();
+                        if self.snapshot.last_error == previous_error {
+                            self.snapshot.last_error = self.persistent_warning();
+                        }
+                    }
+                    self.snapshot.config = self.effective_config();
+                    self.emit_snapshot();
+                    CommandOutcome::Ack(self.snapshot.clone())
+                }
+                Err(e) => CommandOutcome::Error(e.to_string()),
+            },
             Command::CyclePreset => self.cycle_preset(),
             Command::UpdatePresets(new_presets) => {
                 match validate_and_normalize_presets(&new_presets) {
@@ -333,20 +314,7 @@ where
                 } else {
                     self.options.override_button_cycle = None;
                     self.snapshot.config = self.effective_config();
-                    if let Some(ref mut dev) = self.active_device
-                        && let Some(disp) = self.pool.get_mut(&dev.transport_id)
-                    {
-                        match dev.set_top_buttons_diverted(disp, enabled) {
-                            Ok(cids) => {
-                                if let Some(ref mut d) = self.snapshot.device {
-                                    d.diverted_cids = cids;
-                                }
-                            }
-                            Err(e) => {
-                                self.snapshot.last_error = Some(e.to_string());
-                            }
-                        }
-                    }
+                    self.sync_top_buttons(false);
                     self.emit_snapshot();
                     CommandOutcome::Ack(self.snapshot.clone())
                 }
@@ -449,7 +417,10 @@ where
 
         if let Some(ref reading) = dpi_reading {
             if reading.current != desired && self.snapshot.config.auto_restore {
-                match dev.set_dpi(disp, desired) {
+                match dev
+                    .check_dpi_support(desired)
+                    .and_then(|()| dev.set_dpi(disp, desired).map_err(|e| e.to_string()))
+                {
                     Ok(SetDpiOutcome::Confirmed { dpi }) => {
                         dpi_reading = Some(crate::hidpp::features::dpi::DpiReading {
                             current: dpi,
@@ -473,8 +444,7 @@ where
                             observed,
                         };
                     }
-                    Err(e) => {
-                        let msg = e.to_string();
+                    Err(msg) => {
                         connect_error = Some(msg.clone());
                         sync_state = DpiSyncState::Error(msg);
                     }
@@ -489,21 +459,6 @@ where
             }
         }
 
-        let diverted_cids = if self.snapshot.config.top_button_cycle {
-            match dev.set_top_buttons_diverted(disp, true) {
-                Ok(cids) => cids,
-                Err(e) => {
-                    warn!(error = %e, "failed to divert top button on connect");
-                    if connect_error.is_none() {
-                        connect_error = Some(format!("Button divert failed: {e}"));
-                    }
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
-        };
-
         let dev_snapshot = DeviceSnapshot {
             name: dev.name.clone(),
             connection: dev.connection_kind.clone(),
@@ -515,30 +470,31 @@ where
             default_dpi: dpi_reading.map(|r| r.default),
             supported_dpi: dev.dpi_capabilities.clone(),
             battery,
-            diverted_cids,
+            diverted_cids: Vec::new(),
         };
 
-        info!(
-            device = %dev_snapshot.name,
-            dpi = ?dev_snapshot.observed_dpi,
-            desired,
-            "connected HID++ device"
-        );
-
-        let now = self.clock.now();
         self.active_device = Some(dev);
         self.reconnect_attempt = 0;
         self.next_reconnect_at = None;
-        self.last_reconcile = now;
-        self.last_battery_poll = now;
 
         self.snapshot.connection_state = ConnectionState::Connected;
         self.snapshot.dpi_sync_state = sync_state;
         self.snapshot.device = Some(dev_snapshot);
-        self.snapshot.last_error = connect_error
-            .or_else(|| self.dpi_persist_error.clone())
-            .or_else(|| self.config_store.load_warning().map(str::to_string));
+        self.snapshot.last_error = connect_error.or_else(|| self.persistent_warning());
         self.snapshot.reconnect_attempt = 0;
+        self.sync_top_buttons(false);
+        let Some(device) = &self.snapshot.device else {
+            return;
+        };
+        info!(
+            device = %device.name,
+            dpi = ?device.observed_dpi,
+            desired,
+            "connected HID++ device"
+        );
+        let now = self.clock.now();
+        self.last_reconcile = now;
+        self.last_battery_poll = now;
         self.emit_snapshot();
     }
 
@@ -592,6 +548,7 @@ where
             dev.invalidate_session_caches();
         }
         self.pool.clear();
+        self.button_divert_error = None;
         self.snapshot.device = None;
         self.snapshot.connection_state = ConnectionState::Disconnected;
         self.snapshot.dpi_sync_state = DpiSyncState::Unknown;
@@ -674,6 +631,9 @@ where
         if now.duration_since(self.last_reconcile) >= check_interval {
             self.last_reconcile = now;
             self.reconcile_dpi();
+            if self.sync_top_buttons(true) {
+                self.emit_snapshot();
+            }
         }
 
         if self.active_device.is_some()
@@ -686,10 +646,53 @@ where
 
     fn refresh_connected_device(&mut self) {
         self.reconcile_dpi();
+        self.sync_top_buttons(true);
         if self.active_device.is_some() {
             self.poll_battery();
         }
         self.emit_snapshot();
+    }
+
+    fn sync_top_buttons(&mut self, check_hardware: bool) -> bool {
+        let (Some(dev), Some(snapshot)) = (&mut self.active_device, &mut self.snapshot.device)
+        else {
+            return false;
+        };
+        let Some(disp) = self.pool.get_mut(&dev.transport_id) else {
+            return false;
+        };
+
+        let enabled = self.snapshot.config.top_button_cycle;
+        let result = if check_hardware {
+            dev.reconcile_top_buttons(disp, enabled)
+        } else {
+            dev.set_top_buttons_diverted(disp, enabled).map(|_| ())
+        };
+        if let Err(error @ HidppError::Disconnected(_)) = &result {
+            self.handle_transport_lost(error.to_string());
+            return false;
+        }
+        let mut changed = snapshot.diverted_cids != dev.diverted_cids;
+        if changed {
+            snapshot.diverted_cids.clone_from(&dev.diverted_cids);
+        }
+
+        let button_error = result
+            .err()
+            .map(|error| format!("Button diversion failed. {error}"));
+        if self.button_divert_error != button_error {
+            if let Some(error) = &button_error {
+                warn!("{error}");
+            }
+            let showing_warning = self.snapshot.last_error == self.persistent_warning();
+            self.button_divert_error = button_error;
+            if showing_warning || self.snapshot.last_error.is_none() {
+                let warning = self.persistent_warning();
+                changed |= self.snapshot.last_error != warning;
+                self.snapshot.last_error = warning;
+            }
+        }
+        changed
     }
 
     fn poll_battery(&mut self) {
@@ -761,42 +764,43 @@ where
         };
 
         let desired = self.snapshot.desired_dpi;
+        let mut observed_changed = false;
         if let Some(ref mut d) = self.snapshot.device {
+            observed_changed =
+                d.observed_dpi != Some(reading.current) || d.default_dpi != Some(reading.default);
             d.observed_dpi = Some(reading.current);
             d.default_dpi = Some(reading.default);
         }
 
-        if reading.current != desired {
-            if self.snapshot.config.auto_restore {
-                info!(
-                    observed = reading.current,
-                    desired,
-                    "DPI reset/drift detected; restoring desired DPI without cycling presets"
-                );
-                let _ = self.write_dpi_to_hardware(desired, false, false);
-                if self.snapshot.config.top_button_cycle
-                    && let Some(ref mut dev) = self.active_device
-                    && let Some(disp) = self.pool.get_mut(&dev.transport_id)
-                    && let Ok(cids) = dev.set_top_buttons_diverted(disp, true)
-                    && let Some(ref mut d) = self.snapshot.device
-                {
-                    d.diverted_cids = cids;
-                }
-            } else {
-                let next_sync = DpiSyncState::Mismatch {
+        let (sync_state, warning) = if reading.current == desired {
+            (DpiSyncState::Confirmed, self.persistent_warning())
+        } else if !self.snapshot.config.auto_restore {
+            (
+                DpiSyncState::Mismatch {
                     requested: desired,
                     observed: reading.current,
-                };
-                if self.snapshot.dpi_sync_state != next_sync {
-                    self.snapshot.dpi_sync_state = next_sync;
-                    self.emit_snapshot();
-                }
-            }
-        } else if self.snapshot.dpi_sync_state != DpiSyncState::Confirmed
-            || self.snapshot.last_error != self.dpi_persist_error
+                },
+                self.persistent_warning(),
+            )
+        } else if let Some(dev) = self.active_device.as_ref()
+            && let Err(error) = dev.check_dpi_support(desired)
         {
-            self.snapshot.dpi_sync_state = DpiSyncState::Confirmed;
-            self.snapshot.last_error = self.dpi_persist_error.clone();
+            (DpiSyncState::Error(error.clone()), Some(error))
+        } else {
+            info!(
+                observed = reading.current,
+                desired, "DPI reset/drift detected; restoring desired DPI without cycling presets"
+            );
+            let _ = self.write_dpi_to_hardware(desired, false, false);
+            return;
+        };
+
+        if observed_changed
+            || self.snapshot.dpi_sync_state != sync_state
+            || self.snapshot.last_error != warning
+        {
+            self.snapshot.dpi_sync_state = sync_state;
+            self.snapshot.last_error = warning;
             self.emit_snapshot();
         }
     }
@@ -806,17 +810,10 @@ where
             return CommandOutcome::Error(e.to_string());
         }
 
-        if let Some(ref dev) = self.active_device
-            && let Some(ref caps) = dev.dpi_capabilities
-            && !caps.contains(dpi)
+        if let Some(dev) = self.active_device.as_ref()
+            && let Err(error) = dev.check_dpi_support(dpi)
         {
-            let msg = format!(
-                "DPI {dpi} is not supported by {} (range {}..={})",
-                dev.name,
-                caps.min().unwrap_or(0),
-                caps.max().unwrap_or(0)
-            );
-            return CommandOutcome::Error(msg);
+            return CommandOutcome::Error(error);
         }
 
         self.write_dpi_to_hardware(dpi, persist, true)
@@ -866,10 +863,11 @@ where
                 if let Err(e) = self.config_store.set_current_dpi(target_dpi, true) {
                     return CommandOutcome::Error(e.to_string());
                 }
-                if self.snapshot.last_error == self.dpi_persist_error {
-                    self.snapshot.last_error = None;
-                }
+                let showing_warning = self.snapshot.last_error == self.persistent_warning();
                 self.dpi_persist_error = None;
+                if showing_warning {
+                    self.snapshot.last_error = self.persistent_warning();
+                }
             }
             self.snapshot.config = self.effective_config();
             self.snapshot.desired_dpi = target_dpi;
@@ -905,7 +903,7 @@ where
                         .map(|error| format!("Device accepted {dpi} DPI. Saving the configuration failed. {error}"));
                     self.snapshot.config = self.effective_config();
                 }
-                self.snapshot.last_error = self.dpi_persist_error.clone();
+                self.snapshot.last_error = self.persistent_warning();
                 self.emit(EngineEvent::DpiChanged {
                     dpi,
                     device_name: dev_name,

@@ -33,6 +33,9 @@ pub enum ConfigError {
     #[error("I/O error accessing config: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("cannot save unreadable config at {0}. Restore read access and restart MX DPI Manager")]
+    UnreadableConfig(PathBuf),
+
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -68,6 +71,7 @@ impl Default for AppConfig {
 pub enum ConfigLoadStatus {
     Loaded,
     NotFoundUsingDefaults,
+    ReadFailed,
     MigratedLegacy { backup_path: Option<PathBuf> },
     CorruptBackedUp { backup_path: PathBuf },
     CorruptBackupFailed,
@@ -193,22 +197,27 @@ fn create_backup_copy(path: &Path, suffix: &str) -> Option<PathBuf> {
 /// Load configuration from `path`, supporting legacy aliases (`target_dpi`, `notify`)
 /// while letting canonical keys win on conflict. Invalid JSON is backed up and never overwritten.
 pub fn load_config_from(path: &Path) -> ConfigLoadResult {
-    if !path.exists() {
-        return ConfigLoadResult {
-            config: AppConfig::default(),
-            status: ConfigLoadStatus::NotFoundUsingDefaults,
-            warning: None,
-        };
-    }
-
     let raw_bytes = match fs::read(path) {
         Ok(b) => b,
-        Err(e) => {
-            let msg = format!("Failed to read {}: {e}; using defaults", path.display());
-            warn!("{msg}");
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+        {
             return ConfigLoadResult {
                 config: AppConfig::default(),
                 status: ConfigLoadStatus::NotFoundUsingDefaults,
+                warning: None,
+            };
+        }
+        Err(e) => {
+            let msg = format!(
+                "Failed to read {}. {e}. Using defaults with saving disabled",
+                path.display()
+            );
+            warn!("{msg}");
+            return ConfigLoadResult {
+                config: AppConfig::default(),
+                status: ConfigLoadStatus::ReadFailed,
                 warning: Some(msg),
             };
         }
@@ -401,6 +410,9 @@ impl ConfigStore {
 
     /// Update the in-memory config and atomically write to disk only if it changed.
     pub fn update_and_save(&mut self, next: AppConfig) -> Result<bool, ConfigError> {
+        if self.load_status == ConfigLoadStatus::ReadFailed {
+            return Err(ConfigError::UnreadableConfig(self.path.clone()));
+        }
         if self.load_status == ConfigLoadStatus::CorruptBackupFailed {
             return Err(ConfigError::Io(std::io::Error::other(
                 "refusing to overwrite corrupt config because backup failed",
@@ -422,6 +434,7 @@ impl ConfigStore {
         save_config_atomic(&self.path, &normalized)?;
         self.config = normalized.clone();
         self.last_persisted = Some(normalized);
+        self.load_warning = None;
         Ok(true)
     }
 
