@@ -377,6 +377,10 @@ fn run_set(dpi: u16, persist: bool) -> u8 {
                 return 1;
             }
         },
+        Ok(IpcResponse::DpiDeferred(_)) => {
+            println!("[OK] Queued {dpi} DPI for when a mouse connects.");
+            return 0;
+        }
         Ok(IpcResponse::Error(msg)) => {
             eprintln!("[X] {msg}");
             return 1;
@@ -508,10 +512,7 @@ fn run_daemon(
 
     let ctrlc_tx = cmd_tx.clone();
     let _ = ctrlc::set_handler(move || {
-        let _ = ctrlc_tx.send(CommandRequest {
-            command: Command::Shutdown,
-            reply: None,
-        });
+        let _ = ctrlc_tx.send(CommandRequest::new(Command::Shutdown, None));
     });
 
     let mut worker = HidWorker::new(
@@ -567,17 +568,14 @@ fn run_reconnect() -> u8 {
 }
 
 fn run_install(headless: bool, dpi: Option<u16>, migrate_legacy: bool) -> u8 {
-    if let Some(d) = dpi {
-        if let Err(e) = validate_dpi(d) {
-            eprintln!("Error: {e}");
-            return 2;
-        }
-        if let Err(e) = save_startup_dpi(d) {
-            eprintln!("Error saving config: {e}");
-            return 1;
-        }
+    if let Some(dpi) = dpi
+        && let Err(error) = validate_dpi(dpi)
+    {
+        eprintln!("Error: {error}");
+        return 2;
     }
 
+    let headless = headless || !cfg!(feature = "tray");
     match platform::install_autostart(headless, migrate_legacy) {
         Ok(status) => {
             println!("[OK] Installed autostart ({})", status.adapter_name);
@@ -591,6 +589,22 @@ fn run_install(headless: bool, dpi: Option<u16>, migrate_legacy: bool) -> u8 {
                 );
                 println!(
                     "    Re-run with '--migrate-legacy' or run 'mxdpi uninstall --include-legacy' to avoid duplicate daemons."
+                );
+            }
+            if let Some(dpi) = dpi
+                && let Err(error) = save_startup_dpi(dpi)
+            {
+                eprintln!("Autostart was installed. Could not save startup DPI. {error}");
+                return 1;
+            }
+            #[cfg(target_os = "macos")]
+            if headless
+                && !status.running
+                && !is_engine_locked(&default_state_dir())
+                && let Err(error) = platform::macos::start_installed_agent()
+            {
+                eprintln!(
+                    "Autostart was installed for the next login. Could not start the daemon now. {error}"
                 );
             }
             0

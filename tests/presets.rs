@@ -152,6 +152,63 @@ fn diagnostics_json_sends_config_warnings_to_stderr() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid JSON"));
 }
 
+#[cfg(target_os = "macos")]
+fn isolated_macos_cli(tmp: &TempDir) -> Command {
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_mxdpi"));
+    cli.env_clear()
+        .env("HOME", &tmp.0)
+        // Isolate login registration as well as the files written by the installer.
+        .env("PATH", tmp.path("empty-path"))
+        .env("MXDPI_STATE_DIR", tmp.path("state"));
+    cli
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn failed_migration_preserves_legacy_agent_and_startup_dpi() {
+    use mx_dpi_manager::platform::macos::{legacy_plist_path_for, plist_path_for};
+
+    let tmp = TempDir::new("migration_failure");
+    let current = plist_path_for(&tmp.0);
+    let legacy = legacy_plist_path_for(&tmp.0);
+    let config_file = tmp.path("state/config.json");
+    let original_config = br#"{"schema_version":1,"current_dpi":1100}"#;
+    fs::create_dir_all(config_file.parent().unwrap()).unwrap();
+    fs::write(&config_file, original_config).unwrap();
+    // A directory at the destination prevents replacement of the LaunchAgent.
+    fs::create_dir_all(&current).unwrap();
+    fs::write(&legacy, "legacy agent").unwrap();
+
+    let result = isolated_macos_cli(&tmp)
+        .args(["install", "--headless", "--migrate-legacy", "--dpi", "1800"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(legacy).unwrap(), "legacy agent");
+    assert_eq!(fs::read(config_file).unwrap(), original_config);
+}
+
+#[cfg(all(target_os = "macos", not(feature = "tray")))]
+#[test]
+fn headless_install_registers_daemon_on_macos() {
+    use mx_dpi_manager::platform::macos::plist_path_for;
+
+    let tmp = TempDir::new("headless_autostart");
+    let result = isolated_macos_cli(&tmp)
+        .args(["install", "--dpi", "1800"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let plist = fs::read_to_string(plist_path_for(&tmp.0)).unwrap();
+    assert!(plist.contains("<string>daemon</string>"));
+    assert_eq!(
+        ConfigStore::open_at(tmp.path("state/config.json"))
+            .get()
+            .current_dpi,
+        1800
+    );
+}
+
 #[test]
 fn atomic_config_save_skips_unchanged_and_preserves_preset_order() {
     let tmp = TempDir::new("atomic");

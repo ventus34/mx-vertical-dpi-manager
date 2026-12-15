@@ -37,6 +37,7 @@ pub fn install_autostart(
     migrate_legacy: bool,
 ) -> Result<AutostartStatus, PlatformError> {
     let exe = std::env::current_exe()?;
+    let headless = headless || !cfg!(feature = "tray");
     #[cfg(target_os = "macos")]
     {
         macos::install_autostart(&exe, headless, migrate_legacy)

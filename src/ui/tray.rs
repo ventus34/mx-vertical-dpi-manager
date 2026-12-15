@@ -49,6 +49,7 @@ enum MenuAction {
 struct TrayApplication {
     snapshot: EngineSnapshot,
     autostart: AutostartStatus,
+    autostart_error: Option<String>,
     tray_icon: Option<TrayIcon>,
     menu_actions: HashMap<MenuId, MenuAction>,
     cmd_tx: Sender<CommandRequest>,
@@ -72,8 +73,10 @@ impl TrayApplication {
                         DpiSyncState::Mismatch { .. } | DpiSyncState::Error(_) => format!("{obs}?"),
                         DpiSyncState::Unknown => format!("{obs}"),
                     }
+                } else if snap.dpi_sync_state == DpiSyncState::UnverifiedAck {
+                    format!("{}*", snap.desired_dpi)
                 } else {
-                    format!("{}", snap.desired_dpi)
+                    "--".to_string()
                 }
             }
             ConnectionState::Discovering
@@ -163,6 +166,10 @@ impl TrayApplication {
 
         if let Some(ref err) = self.snapshot.last_error {
             let err_item = MenuItem::new(format!("Status: {err}"), false, None);
+            menu.append(&err_item).map_err(|e| e.to_string())?;
+        }
+        if let Some(ref err) = self.autostart_error {
+            let err_item = MenuItem::new(format!("Autostart: {err}"), false, None);
             menu.append(&err_item).map_err(|e| e.to_string())?;
         }
 
@@ -316,29 +323,33 @@ impl TrayApplication {
     fn handle_menu_action(&mut self, action: MenuAction, event_loop: &ActiveEventLoop) {
         match action {
             MenuAction::SetPreset(dpi) => {
-                let _ = self.cmd_tx.send(CommandRequest {
-                    command: Command::SetDpi { dpi, persist: true },
-                    reply: None,
-                });
+                let _ = self.cmd_tx.send(CommandRequest::new(
+                    Command::SetDpi { dpi, persist: true },
+                    None,
+                ));
             }
             MenuAction::ToggleButtonCycle => {
                 let next = !self.snapshot.config.top_button_cycle;
-                let _ = self.cmd_tx.send(CommandRequest {
-                    command: Command::SetButtonCycle(next),
-                    reply: None,
-                });
+                let _ = self
+                    .cmd_tx
+                    .send(CommandRequest::new(Command::SetButtonCycle(next), None));
             }
             MenuAction::ToggleAutoRestore => {
                 let next = !self.snapshot.config.auto_restore;
-                let _ = self.cmd_tx.send(CommandRequest {
-                    command: Command::SetAutoRestore(next),
-                    reply: None,
-                });
+                let _ = self
+                    .cmd_tx
+                    .send(CommandRequest::new(Command::SetAutoRestore(next), None));
             }
             MenuAction::ToggleAutostart => {
                 match platform::set_tray_autostart(!self.autostart.installed) {
-                    Ok(status) => self.autostart = status,
-                    Err(e) => warn!(error = %e, "failed to update autostart"),
+                    Ok(status) => {
+                        self.autostart = status;
+                        self.autostart_error = None;
+                    }
+                    Err(error) => {
+                        warn!(%error, "failed to update autostart");
+                        self.autostart_error = Some(error.to_string());
+                    }
                 }
                 self.refresh_tray_visuals();
             }
@@ -347,10 +358,9 @@ impl TrayApplication {
                 self.spawn_settings_window();
             }
             MenuAction::Reconnect => {
-                let _ = self.cmd_tx.send(CommandRequest {
-                    command: Command::Reconnect,
-                    reply: None,
-                });
+                let _ = self
+                    .cmd_tx
+                    .send(CommandRequest::new(Command::Reconnect, None));
             }
             MenuAction::Quit => {
                 self.shutdown_and_exit(event_loop);
@@ -360,10 +370,9 @@ impl TrayApplication {
 
     fn shutdown_and_exit(&mut self, event_loop: &ActiveEventLoop) {
         let (reply_tx, reply_rx) = mpsc::channel();
-        let _ = self.cmd_tx.send(CommandRequest {
-            command: Command::Shutdown,
-            reply: Some(reply_tx),
-        });
+        let _ = self
+            .cmd_tx
+            .send(CommandRequest::new(Command::Shutdown, Some(reply_tx)));
         let _ = reply_rx.recv_timeout(Duration::from_secs(2));
 
         if let Some(ipc) = self.ipc_server.take() {
@@ -607,15 +616,13 @@ pub fn run_tray_mode(open_settings_on_start: bool) -> i32 {
     // Forward Ctrl+C / SIGTERM cleanly to worker shutdown
     let ctrlc_tx = cmd_tx.clone();
     let _ = ctrlc::set_handler(move || {
-        let _ = ctrlc_tx.send(CommandRequest {
-            command: Command::Shutdown,
-            reply: None,
-        });
+        let _ = ctrlc_tx.send(CommandRequest::new(Command::Shutdown, None));
     });
 
     let mut app = TrayApplication {
         snapshot: initial_snapshot,
         autostart: platform::autostart_status(),
+        autostart_error: None,
         tray_icon: None,
         menu_actions: HashMap::new(),
         cmd_tx,
@@ -692,5 +699,9 @@ mod tests {
             observed: 1400,
         };
         assert_eq!(TrayApplication::format_tray_title(&snap), "1400?");
+
+        snap.device.as_mut().unwrap().observed_dpi = None;
+        snap.dpi_sync_state = DpiSyncState::Error("read failed".into());
+        assert_eq!(TrayApplication::format_tray_title(&snap), "--");
     }
 }

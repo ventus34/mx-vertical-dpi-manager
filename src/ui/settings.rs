@@ -164,6 +164,14 @@ impl SettingsApp {
                     return;
                 }
             }
+            Ok(IpcResponse::DpiDeferred(snapshot)) => {
+                self.status_banner = Some(format!(
+                    "Queued {} DPI for when a mouse connects.",
+                    snapshot.desired_dpi
+                ));
+                self.snapshot = Some(snapshot);
+                self.ipc_error = None;
+            }
             Ok(IpcResponse::Ok) => {}
             Ok(IpcResponse::Error(error)) => {
                 self.status_banner = Some(error);

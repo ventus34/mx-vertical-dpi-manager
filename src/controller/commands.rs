@@ -1,6 +1,7 @@
 //! Typed commands sent from tray, CLI/IPC, or settings UI to the HID worker.
 
 use std::sync::mpsc::Sender;
+use std::time::Instant;
 
 use crate::controller::state::EngineSnapshot;
 use crate::hidpp::features::dpi::SetDpiOutcome;
@@ -28,10 +29,23 @@ pub enum CommandOutcome {
         outcome: SetDpiOutcome,
         snapshot: EngineSnapshot,
     },
+    DpiDeferred(EngineSnapshot),
     Error(String),
 }
 
 pub struct CommandRequest {
     pub command: Command,
     pub reply: Option<Sender<CommandOutcome>>,
+    /// Latest point at which the worker may start this command.
+    pub deadline: Option<Instant>,
+}
+
+impl CommandRequest {
+    pub fn new(command: Command, reply: Option<Sender<CommandOutcome>>) -> Self {
+        Self {
+            command,
+            reply,
+            deadline: None,
+        }
+    }
 }

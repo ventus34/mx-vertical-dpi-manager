@@ -81,10 +81,10 @@ Running `mxdpi` with no subcommand starts tray mode (equivalent to `mxdpi tray`)
 | `mxdpi` / `mxdpi tray` | Start tray mode (if already running, opens the settings window) |
 | `mxdpi gui` / `mxdpi settings` | Open the settings window (starts tray mode if not already running) |
 | `mxdpi status [--json]` | Show connected device, battery, and DPI information |
-| `mxdpi set <DPI> [--no-persist]` | Set DPI directly (`--no-persist` skips saving `current_dpi` to `config.json`) |
+| `mxdpi set <DPI> [--no-persist]` | Set DPI or queue it until a mouse connects to the running engine. `--no-persist` skips saving `current_dpi` to `config.json`. |
 | `mxdpi daemon [--dpi N] [--presets CSV] [--no-button] [--interval SECS]` | Run headless background daemon + local IPC server |
 | `mxdpi reconnect` | Trigger immediate device rediscovery on the running engine |
-| `mxdpi install [--headless] [--dpi N]` | Install user-scoped autostart entry |
+| `mxdpi install [--headless] [--dpi N]` | Install user-scoped autostart. Builds without tray support register the daemon automatically. |
 | `mxdpi uninstall` | Remove user-scoped autostart entry |
 | `mxdpi diagnostics [--json]` | Print OS, config, lock/IPC, autostart, and HID interface diagnostics |
 

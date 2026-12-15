@@ -305,8 +305,8 @@ where
             let conn_kind = infer_connection_kind(&id);
             let mut dev =
                 LogicalDevice::new(id.clone(), dev_idx, name, conn_kind, supports_dpi, cache);
-            if supports_dpi {
-                let _ = dev.get_supported_dpi(disp);
+            if supports_dpi && let Err(error) = dev.get_supported_dpi(disp) {
+                debug!(device = %dev.name, %error, "could not read supported DPI during discovery");
             }
 
             seen_logical.insert(key);
@@ -320,6 +320,8 @@ where
 
         if transport_disconnected {
             pool.remove(&id);
+            active_transports.remove(&id);
+            detected.retain(|device| device.transport_id != id);
         }
     }
 

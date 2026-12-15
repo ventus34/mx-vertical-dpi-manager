@@ -124,3 +124,19 @@ pub enum HidppError {
     #[error("feature 0x{0:04X} not supported by device")]
     UnsupportedFeature(u16),
 }
+
+impl HidppError {
+    pub(crate) fn requires_rediscovery(&self) -> bool {
+        matches!(
+            self,
+            Self::Disconnected(_)
+                | Self::TransportRead(_)
+                | Self::TransportWrite(_)
+                | Self::ProtocolV1 { .. }
+                | Self::ProtocolV2 {
+                    code: Hidpp20ErrorCode::InvalidFeatureIndex,
+                    ..
+                }
+        )
+    }
+}

@@ -364,7 +364,7 @@ pub fn write_dpi<T: HidTransport, C: Clock>(
             observed: reading.current,
         }),
         Ok(None) => Ok(SetDpiOutcome::UnverifiedAck),
-        Err(HidppError::Disconnected(msg)) => Err(HidppError::Disconnected(msg)),
+        Err(error) if error.requires_rediscovery() => Err(error),
         Err(_) => Ok(SetDpiOutcome::UnverifiedAck),
     }
 }

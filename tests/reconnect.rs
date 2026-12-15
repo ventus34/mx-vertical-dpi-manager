@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mx_dpi_manager::config::ConfigStore;
 use mx_dpi_manager::controller::commands::{Command, CommandOutcome, CommandRequest};
@@ -14,8 +14,8 @@ use mx_dpi_manager::hidpp::discovery::mock::MockEnumerator;
 use mx_dpi_manager::hidpp::features::dpi::SetDpiOutcome;
 use mx_dpi_manager::hidpp::packet::{
     CID_TOP_BUTTON_DPI, FEATURE_ADJUSTABLE_DPI, FEATURE_DEVICE_NAME, FEATURE_FEATURE_SET,
-    FEATURE_REPROG_CONTROLS_V4, FEATURE_UNIFIED_BATTERY, HIDPP10_ERROR_SUB_ID, REPORT_LONG,
-    REPORT_SHORT,
+    FEATURE_REPROG_CONTROLS_V4, FEATURE_UNIFIED_BATTERY, HIDPP10_ERROR_SUB_ID,
+    HIDPP20_ERROR_FEATURE_IDX, REPORT_LONG, REPORT_SHORT,
 };
 use mx_dpi_manager::hidpp::transport::TransportId;
 use mx_dpi_manager::hidpp::transport::mock::{FakeClock, MockTransport};
@@ -64,6 +64,10 @@ fn reply(dev_idx: u8, feat_idx: u8, fn_id: u8, sw_id: u8, params: &[u8]) -> Vec<
 struct HardwareSim {
     current_dpi: u16,
     default_dpi: u16,
+    dpi_feature_index: Option<u8>,
+    dpi_read_offline: bool,
+    dpi_list_timeouts: usize,
+    dpi_list_requests: usize,
     divert_flags: u8,
     divert_writes: usize,
     reject_dpi: Option<u16>,
@@ -86,6 +90,18 @@ fn make_mouse_transport(
         let fn_id = req[3] >> 4;
         let sw_id = req[3] & 0x0F;
         let mut s = hw.lock().unwrap();
+        let dpi_feature_index = s.dpi_feature_index.unwrap_or(0x04);
+
+        if feat_idx == 0x04 && feat_idx != dpi_feature_index {
+            reads.push_back(Ok(reply(
+                dev_idx,
+                HIDPP20_ERROR_FEATURE_IDX,
+                feat_idx >> 4,
+                feat_idx & 0x0F,
+                &[req[3], 0x06], // InvalidFeatureIndex
+            )));
+            return;
+        }
 
         match feat_idx {
             0x00 => {
@@ -94,7 +110,7 @@ fn make_mouse_transport(
                     FEATURE_FEATURE_SET => 0x01,
                     FEATURE_DEVICE_NAME => 0x02,
                     FEATURE_UNIFIED_BATTERY => 0x03,
-                    FEATURE_ADJUSTABLE_DPI => 0x04,
+                    FEATURE_ADJUSTABLE_DPI => dpi_feature_index,
                     FEATURE_REPROG_CONTROLS_V4 => 0x05,
                     _ => 0x00,
                 };
@@ -118,23 +134,31 @@ fn make_mouse_transport(
                     &[90, 0x08, 0x00, 0x00],
                 )));
             }
-            0x04 => match fn_id {
+            idx if idx == dpi_feature_index => match fn_id {
                 0x01 => {
+                    s.dpi_list_requests += 1;
+                    if s.dpi_list_timeouts > 0 {
+                        s.dpi_list_timeouts -= 1;
+                        return;
+                    }
                     reads.push_back(Ok(reply(
                         dev_idx,
-                        0x04,
+                        idx,
                         0x01,
                         sw_id,
                         &[0x00, 0x01, 0x90, 0xE0, 0x32, 0x0F, 0xA0, 0x00, 0x00],
                     )));
                 }
                 0x02 => {
+                    if s.dpi_read_offline {
+                        return;
+                    }
                     let reported = s.force_readback_dpi.unwrap_or(s.current_dpi);
                     let c = reported.to_be_bytes();
                     let d = s.default_dpi.to_be_bytes();
                     reads.push_back(Ok(reply(
                         dev_idx,
-                        0x04,
+                        idx,
                         0x02,
                         sw_id,
                         &[0x00, c[0], c[1], d[0], d[1]],
@@ -148,7 +172,7 @@ fn make_mouse_transport(
                     }
                     reads.push_back(Ok(reply(
                         dev_idx,
-                        0x04,
+                        idx,
                         0x03,
                         sw_id,
                         &[0x00, 0x00, 0x00], // MX Vertical returns 0x0000 on ACK
@@ -338,10 +362,7 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
     // Trigger poll via Refresh or reconcile tick so responder pushes pending_events onto mock read queue
     let (ack_tx, ack_rx) = mpsc::channel();
     cmd_tx
-        .send(CommandRequest {
-            command: Command::Refresh,
-            reply: Some(ack_tx),
-        })
+        .send(CommandRequest::new(Command::Refresh, Some(ack_tx)))
         .unwrap();
     assert!(worker.step_nonblocking()); // Refresh runs and queues events on read
     let _ = ack_rx.recv().unwrap();
@@ -378,13 +399,13 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
     hw.lock().unwrap().reject_dpi = Some(2400);
     let (set_tx, set_rx) = mpsc::channel();
     cmd_tx
-        .send(CommandRequest {
-            command: Command::SetDpi {
+        .send(CommandRequest::new(
+            Command::SetDpi {
                 dpi: 2400,
                 persist: true,
             },
-            reply: Some(set_tx),
-        })
+            Some(set_tx),
+        ))
         .unwrap();
     assert!(worker.step_nonblocking());
     match set_rx.recv().unwrap() {
@@ -408,13 +429,13 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
     // Restore desired_dpi back to 1800 cleanly
     let (set_tx2, set_rx2) = mpsc::channel();
     cmd_tx
-        .send(CommandRequest {
-            command: Command::SetDpi {
+        .send(CommandRequest::new(
+            Command::SetDpi {
                 dpi: 1800,
                 persist: true,
             },
-            reply: Some(set_tx2),
-        })
+            Some(set_tx2),
+        ))
         .unwrap();
     assert!(worker.step_nonblocking());
     let _ = set_rx2.recv().unwrap();
@@ -423,10 +444,10 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
     hw.lock().unwrap().set_dpi_calls.clear();
     for dpi in [1000, 1200, 1600] {
         cmd_tx
-            .send(CommandRequest {
-                command: Command::SetDpi { dpi, persist: true },
-                reply: None,
-            })
+            .send(CommandRequest::new(
+                Command::SetDpi { dpi, persist: true },
+                None,
+            ))
             .unwrap();
     }
     assert!(worker.step_nonblocking());
@@ -439,10 +460,7 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
         .push_back(Err(HidppError::Disconnected("usb unplugged".into())));
     let (r_tx, r_rx) = mpsc::channel();
     cmd_tx
-        .send(CommandRequest {
-            command: Command::Refresh,
-            reply: Some(r_tx),
-        })
+        .send(CommandRequest::new(Command::Refresh, Some(r_tx)))
         .unwrap();
     assert!(worker.step_nonblocking()); // queues disconnect error on mock transport, poll hits disconnect
     let _ = r_rx.recv();
@@ -463,10 +481,7 @@ fn engine_lifecycle_no_device_wake_reset_button_cycle_and_reconnect() {
     // 8. Clean Shutdown releases button diversion (`0x02`)
     let (q_tx, q_rx) = mpsc::channel();
     cmd_tx
-        .send(CommandRequest {
-            command: Command::Shutdown,
-            reply: Some(q_tx),
-        })
+        .send(CommandRequest::new(Command::Shutdown, Some(q_tx)))
         .unwrap();
     assert!(!worker.step_nonblocking());
     let _ = q_rx.recv().unwrap();
@@ -756,10 +771,7 @@ fn unverified_ack_cycles_and_cli_overrides_survive_dpi_persist() {
 
     let (tx1, rx1) = mpsc::channel();
     cmd_tx
-        .send(CommandRequest {
-            command: Command::CyclePreset,
-            reply: Some(tx1),
-        })
+        .send(CommandRequest::new(Command::CyclePreset, Some(tx1)))
         .unwrap();
     assert!(worker.step_nonblocking());
     match rx1.recv().unwrap() {
@@ -773,10 +785,7 @@ fn unverified_ack_cycles_and_cli_overrides_survive_dpi_persist() {
     // Second CyclePreset must advance 1600 -> 2400 instead of repeating 1600!
     let (tx2, rx2) = mpsc::channel();
     cmd_tx
-        .send(CommandRequest {
-            command: Command::CyclePreset,
-            reply: Some(tx2),
-        })
+        .send(CommandRequest::new(Command::CyclePreset, Some(tx2)))
         .unwrap();
     assert!(worker.step_nonblocking());
     match rx2.recv().unwrap() {
@@ -808,13 +817,17 @@ struct ConnectedWorker {
 
 impl ConnectedWorker {
     fn new(case: &str, options: WorkerOptions) -> Self {
+        Self::with_hardware(case, options, HardwareSim::default())
+    }
+
+    fn with_hardware(case: &str, options: WorkerOptions, hardware: HardwareSim) -> Self {
         let temp = TempDir::new(case);
         let clock = FakeClock::new();
         let enumerator = MockEnumerator::new();
         let hardware = Arc::new(Mutex::new(HardwareSim {
             current_dpi: 1400,
             default_dpi: 1000,
-            ..Default::default()
+            ..hardware
         }));
         let id = TransportId {
             path: "bt://mock-mx-vertical".into(),
@@ -855,10 +868,7 @@ impl ConnectedWorker {
     fn command(&mut self, command: Command) -> CommandOutcome {
         let (reply, response) = mpsc::channel();
         self.commands
-            .send(CommandRequest {
-                command,
-                reply: Some(reply),
-            })
+            .send(CommandRequest::new(command, Some(reply)))
             .unwrap();
         assert!(self.worker.step_nonblocking());
         response.try_recv().unwrap()
@@ -870,6 +880,258 @@ impl ConnectedWorker {
 }
 
 #[test]
+fn rediscovery_recovers_a_changed_dpi_feature_index() {
+    let mut device = ConnectedWorker::new("changed_feature_index", WorkerOptions::default());
+    {
+        let mut hw = device.hardware.lock().unwrap();
+        hw.dpi_feature_index = Some(0x06);
+        hw.current_dpi = 1000;
+    }
+
+    device.clock.advance(Duration::from_secs(3));
+    assert!(device.worker.step_nonblocking());
+    assert_eq!(
+        device.worker.snapshot().connection_state,
+        ConnectionState::Reconnecting
+    );
+    assert_eq!(
+        device.worker.snapshot().dpi_sync_state,
+        DpiSyncState::Unknown
+    );
+    assert!(device.worker.snapshot().device.is_none());
+
+    device.clock.advance(Duration::from_secs(2));
+    assert!(device.worker.step_nonblocking());
+    assert_eq!(
+        device.worker.snapshot().connection_state,
+        ConnectionState::Connected
+    );
+    assert_eq!(
+        device.worker.snapshot().dpi_sync_state,
+        DpiSyncState::Confirmed
+    );
+    assert_eq!(device.hardware.lock().unwrap().current_dpi, 1400);
+}
+
+#[test]
+fn reconnect_releases_previous_diversion_when_cycling_was_disabled_offline() {
+    let mut device = ConnectedWorker::new("release_after_timeout", WorkerOptions::default());
+    assert_eq!(device.hardware.lock().unwrap().divert_flags & 1, 1);
+    device.hardware.lock().unwrap().dpi_read_offline = true;
+    device.clock.advance(Duration::from_secs(3));
+    assert!(device.worker.step_nonblocking());
+    assert_eq!(
+        device.worker.snapshot().connection_state,
+        ConnectionState::Reconnecting
+    );
+    assert!(matches!(
+        device.command(Command::SetButtonCycle(false)),
+        CommandOutcome::Ack(_)
+    ));
+
+    device.hardware.lock().unwrap().dpi_read_offline = false;
+    device.clock.advance(Duration::from_secs(2));
+    assert!(device.worker.step_nonblocking());
+    assert_eq!(
+        device.worker.snapshot().connection_state,
+        ConnectionState::Connected
+    );
+    assert!(!device.worker.snapshot().config.top_button_cycle);
+    assert_eq!(device.hardware.lock().unwrap().divert_flags & 1, 0);
+
+    device
+        .commands
+        .send(CommandRequest::new(Command::Shutdown, None))
+        .unwrap();
+    assert!(!device.worker.step_nonblocking());
+    assert_eq!(device.hardware.lock().unwrap().divert_flags & 1, 0);
+}
+
+#[test]
+fn rediscovery_tries_another_mouse_when_the_first_dpi_read_fails() {
+    use mx_dpi_manager::hidpp::transport::HidTransport;
+
+    let temp = TempDir::new("second_mouse");
+    let clock = FakeClock::new();
+    let enumerator = MockEnumerator::new();
+    for (name, dpi_read_offline) in [("bt://mouse-a", true), ("bt://mouse-b", false)] {
+        let id = MockTransport::new(name, 0xB020).id().clone();
+        let clock = clock.clone();
+        let hardware = Arc::new(Mutex::new(HardwareSim {
+            current_dpi: 1400,
+            default_dpi: 1000,
+            dpi_read_offline,
+            ..HardwareSim::default()
+        }));
+        enumerator.register_transport(id.clone(), move || {
+            Ok(make_mouse_transport(
+                id.clone(),
+                clock.clone(),
+                hardware.clone(),
+            ))
+        });
+    }
+    let (_commands, rx) = mpsc::channel();
+    let mut worker = HidWorker::new(
+        enumerator,
+        clock,
+        ConfigStore::open_at(temp.path("config.json")),
+        rx,
+        None,
+        WorkerOptions::default(),
+    );
+
+    assert!(worker.step_nonblocking());
+    assert_eq!(
+        worker.snapshot().connection_state,
+        ConnectionState::Connected
+    );
+    assert_eq!(
+        worker.snapshot().device.as_ref().unwrap().transport_path,
+        "bt://mouse-b"
+    );
+}
+
+#[test]
+fn retries_a_failed_dpi_capability_read_before_automatic_writes() {
+    let mut device = ConnectedWorker::with_hardware(
+        "dpi_capabilities_timeout",
+        WorkerOptions {
+            override_dpi: Some(1425),
+            ..WorkerOptions::default()
+        },
+        HardwareSim {
+            dpi_list_timeouts: 2,
+            reject_dpi: Some(1425),
+            ..HardwareSim::default()
+        },
+    );
+    assert!(
+        device
+            .worker
+            .snapshot()
+            .device
+            .as_ref()
+            .unwrap()
+            .supported_dpi
+            .is_none()
+    );
+    assert!(device.hardware.lock().unwrap().set_dpi_calls.is_empty());
+
+    device.clock.advance(Duration::from_secs(3));
+    assert!(device.worker.step_nonblocking());
+    let snap = device.worker.snapshot();
+    assert!(snap.device.as_ref().unwrap().supported_dpi.is_some());
+    assert!(
+        matches!(&snap.dpi_sync_state, DpiSyncState::Error(message) if message.contains("DPI 1425 is not supported"))
+    );
+    let hw = device.hardware.lock().unwrap();
+    assert_eq!(hw.dpi_list_requests, 3);
+    assert!(hw.set_dpi_calls.is_empty());
+}
+
+#[test]
+fn deferred_dpi_applies_once_even_with_automatic_restoration_disabled() {
+    for persist in [false, true] {
+        let mut device = ConnectedWorker::new("deferred_dpi", WorkerOptions::default());
+        assert!(matches!(
+            device.command(Command::SetAutoRestore(false)),
+            CommandOutcome::Ack(_)
+        ));
+        device.hardware.lock().unwrap().dpi_read_offline = true;
+        device.clock.advance(Duration::from_secs(3));
+        assert!(device.worker.step_nonblocking());
+        assert_eq!(
+            device.worker.snapshot().connection_state,
+            ConnectionState::Reconnecting
+        );
+
+        let result = device.command(Command::SetDpi { dpi: 1800, persist });
+        assert!(
+            matches!(result, CommandOutcome::DpiDeferred(snapshot) if snapshot.desired_dpi == 1800)
+        );
+        assert_eq!(
+            device.saved_config().get().current_dpi,
+            if persist { 1800 } else { 1400 }
+        );
+        assert!(device.hardware.lock().unwrap().set_dpi_calls.is_empty());
+
+        device.hardware.lock().unwrap().dpi_read_offline = false;
+        device.clock.advance(Duration::from_secs(2));
+        assert!(device.worker.step_nonblocking());
+        assert_eq!(device.hardware.lock().unwrap().current_dpi, 1800);
+        device.hardware.lock().unwrap().current_dpi = 1000;
+        device.clock.advance(Duration::from_secs(3));
+        assert!(device.worker.step_nonblocking());
+        assert_eq!(device.hardware.lock().unwrap().set_dpi_calls, [1800]);
+    }
+}
+
+#[test]
+fn reports_and_clears_a_tray_configuration_save_error() {
+    let temp = TempDir::new("tray_save_error");
+    let config_file = temp.path("config.json");
+    let (commands, rx) = mpsc::channel();
+    let (events, updates) = mpsc::channel();
+    let mut worker = HidWorker::new(
+        MockEnumerator::new(),
+        FakeClock::new(),
+        ConfigStore::open_at(config_file.clone()),
+        rx,
+        Some(events),
+        WorkerOptions::default(),
+    );
+    assert!(worker.step_nonblocking());
+    updates.try_iter().for_each(drop);
+    fs::create_dir(&config_file).unwrap();
+    commands
+        .send(CommandRequest::new(Command::SetAutoRestore(false), None))
+        .unwrap();
+    assert!(worker.step_nonblocking());
+    assert!(updates.try_iter().any(|event| matches!(
+        event,
+        EngineEvent::SnapshotChanged(snapshot)
+            if snapshot.config.auto_restore && snapshot.last_error.is_some()
+    )));
+
+    fs::remove_dir(config_file).unwrap();
+    commands
+        .send(CommandRequest::new(Command::SetAutoRestore(false), None))
+        .unwrap();
+    assert!(worker.step_nonblocking());
+    assert!(updates.try_iter().any(|event| matches!(
+        event,
+        EngineEvent::SnapshotChanged(snapshot)
+            if !snapshot.config.auto_restore && snapshot.last_error.is_none()
+    )));
+}
+
+#[test]
+fn expired_command_has_no_hardware_or_config_effects() {
+    let mut device = ConnectedWorker::new("expired_dpi", WorkerOptions::default());
+    let (reply, result) = mpsc::channel();
+    device
+        .commands
+        .send(CommandRequest {
+            command: Command::SetDpi {
+                dpi: 1800,
+                persist: true,
+            },
+            reply: Some(reply),
+            deadline: Some(Instant::now()),
+        })
+        .unwrap();
+
+    assert!(device.worker.step_nonblocking());
+    assert!(
+        matches!(result.try_recv(), Ok(CommandOutcome::Error(message)) if message.contains("expired"))
+    );
+    assert_eq!(device.saved_config().get().current_dpi, 1400);
+    assert!(device.hardware.lock().unwrap().set_dpi_calls.is_empty());
+    assert_eq!(device.worker.snapshot().desired_dpi, 1400);
+}
+
+#[test]
 fn queued_dpi_requests_keep_their_own_replies_and_persistence() {
     let mut device = ConnectedWorker::new("queued_dpi_replies", WorkerOptions::default());
     let requests = [(1800, true), (2400, false)];
@@ -878,10 +1140,10 @@ fn queued_dpi_requests_keep_their_own_replies_and_persistence() {
         let (reply, response) = mpsc::channel();
         device
             .commands
-            .send(CommandRequest {
-                command: Command::SetDpi { dpi, persist },
-                reply: Some(reply),
-            })
+            .send(CommandRequest::new(
+                Command::SetDpi { dpi, persist },
+                Some(reply),
+            ))
             .unwrap();
         replies.push(response);
     }

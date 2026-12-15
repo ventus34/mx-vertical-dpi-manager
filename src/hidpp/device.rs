@@ -175,16 +175,12 @@ impl LogicalDevice {
             controls::select_divertable_top_buttons(&self.controls)
         } else {
             self.button_tracker.reset();
-            self.diverted_cids
-                .iter()
-                .chain(&self.unconfirmed_diversions)
-                .copied()
-                .collect()
+            self.claimed_buttons()
         };
 
         let mut first_error = None;
         for cid in candidates {
-            if divert && check_hardware {
+            if check_hardware {
                 match controls::get_cid_divert(
                     disp,
                     self.device_index,
@@ -193,7 +189,7 @@ impl LogicalDevice {
                 ) {
                     Ok(diverted) => {
                         self.record_diversion(cid, diverted);
-                        if diverted {
+                        if diverted == divert {
                             continue;
                         }
                     }
@@ -201,11 +197,13 @@ impl LogicalDevice {
                         code: Hidpp20ErrorCode::InvalidFunctionId | Hidpp20ErrorCode::Unsupported,
                         ..
                     }) => {}
-                    Err(error @ HidppError::Disconnected(_)) => return Err(error),
-                    Err(error) => {
+                    Err(error) if error.requires_rediscovery() => return Err(error),
+                    Err(error) if divert => {
                         first_error.get_or_insert(error);
                         continue;
                     }
+                    // Release an owned control even if its status could not be read.
+                    Err(_) => {}
                 }
             }
 
@@ -218,13 +216,29 @@ impl LogicalDevice {
             }
             match self.set_cid_divert(disp, cid, divert) {
                 Ok(()) => self.record_diversion(cid, divert),
-                Err(error @ HidppError::Disconnected(_)) => return Err(error),
+                Err(error) if error.requires_rediscovery() => return Err(error),
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn claimed_buttons(&self) -> Vec<u16> {
+        self.diverted_cids
+            .iter()
+            .chain(&self.unconfirmed_diversions)
+            .copied()
+            .collect()
+    }
+
+    pub(crate) fn restore_button_claims(&mut self, cids: &[u16]) {
+        for &cid in cids {
+            if !self.diverted_cids.contains(&cid) && !self.unconfirmed_diversions.contains(&cid) {
+                self.unconfirmed_diversions.push(cid);
+            }
+        }
     }
 
     fn record_diversion(&mut self, cid: u16, diverted: bool) {

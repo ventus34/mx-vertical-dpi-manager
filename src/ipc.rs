@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -32,6 +32,11 @@ pub enum IpcError {
 
     #[error("IPC request timed out")]
     Timeout,
+
+    #[error(
+        "the running MX DPI Manager uses an older IPC protocol. Restart the background engine after updating"
+    )]
+    IncompatibleEngine,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,11 +62,50 @@ pub enum IpcResponse {
         outcome: SetDpiOutcome,
         snapshot: Box<EngineSnapshot>,
     },
+    DpiDeferred(Box<EngineSnapshot>),
     Ok,
     Error(String),
 }
 
 pub type OpenSettingsCallback = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum WireRequest {
+    Timed {
+        request: IpcRequest,
+        expires_at: SystemTime,
+    },
+    Legacy(IpcRequest),
+}
+
+impl WireRequest {
+    fn new(request: &IpcRequest, timeout: Duration) -> Self {
+        Self::Timed {
+            request: request.clone(),
+            expires_at: SystemTime::now() + timeout,
+        }
+    }
+
+    fn into_request(self, server_deadline: Instant) -> (IpcRequest, Instant) {
+        match self {
+            Self::Timed {
+                request,
+                expires_at,
+            } => {
+                // Both processes run on this host. Translate the wire deadline into
+                // monotonic time and also enforce the server's own time budget.
+                let now = Instant::now();
+                let remaining = expires_at
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default();
+                let deadline = now + remaining.min(server_deadline.saturating_duration_since(now));
+                (request, deadline)
+            }
+            Self::Legacy(request) => (request, server_deadline),
+        }
+    }
+}
 
 fn validate_line(line: String) -> io::Result<Option<String>> {
     if (line.len() as u64) >= MAX_IPC_LINE_BYTES && !line.ends_with('\n') {
@@ -119,12 +163,13 @@ pub fn unix_socket_path(state_dir: &Path) -> PathBuf {
 }
 
 fn dispatch_ipc_request(
-    req: IpcRequest,
+    request: WireRequest,
     cmd_tx: &Sender<CommandRequest>,
     on_open_settings: Option<&OpenSettingsCallback>,
-    wait: Duration,
+    server_deadline: Instant,
 ) -> IpcResponse {
-    if wait.is_zero() {
+    let (req, deadline) = request.into_request(server_deadline);
+    if Instant::now() >= deadline {
         return IpcResponse::Error("IPC request timed out".into());
     }
     if let IpcRequest::OpenSettings = req {
@@ -159,20 +204,27 @@ fn dispatch_ipc_request(
         .send(CommandRequest {
             command,
             reply: Some(reply_tx),
+            deadline: Some(deadline),
         })
         .is_err()
     {
         return IpcResponse::Error("engine worker is not accepting commands".into());
     }
 
-    match reply_rx.recv_timeout(wait) {
+    match reply_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(CommandOutcome::Ack(snap)) => IpcResponse::Snapshot(Box::new(snap)),
         Ok(CommandOutcome::DpiApplied { outcome, snapshot }) => IpcResponse::DpiApplied {
             outcome,
             snapshot: Box::new(snapshot),
         },
+        Ok(CommandOutcome::DpiDeferred(snapshot)) => IpcResponse::DpiDeferred(Box::new(snapshot)),
         Ok(CommandOutcome::Error(msg)) => IpcResponse::Error(msg),
-        Err(_) => IpcResponse::Error("engine command timed out".into()),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            IpcResponse::Error("engine command timed out".into())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            IpcResponse::Error("engine worker stopped before answering".into())
+        }
     }
 }
 
@@ -285,13 +337,14 @@ mod platform_ipc {
         cmd_tx: &Sender<CommandRequest>,
         on_open_settings: Option<&OpenSettingsCallback>,
     ) {
+        let deadline = Instant::now() + IPC_TIMEOUT;
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(IPC_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IPC_TIMEOUT));
 
         let resp = match read_bounded_line(&stream) {
-            Ok(Some(line)) => match serde_json::from_str::<IpcRequest>(&line) {
-                Ok(req) => dispatch_ipc_request(req, cmd_tx, on_open_settings, IPC_TIMEOUT),
+            Ok(Some(line)) => match serde_json::from_str(&line) {
+                Ok(req) => dispatch_ipc_request(req, cmd_tx, on_open_settings, deadline),
                 Err(e) => IpcResponse::Error(format!("invalid IPC request: {e}")),
             },
             Ok(None) => return,
@@ -307,6 +360,8 @@ mod platform_ipc {
     }
 
     pub fn send_request(state_dir: &Path, req: &IpcRequest) -> Result<IpcResponse, IpcError> {
+        let request = WireRequest::new(req, IPC_TIMEOUT);
+        let deadline = Instant::now() + IPC_TIMEOUT;
         let socket_path = unix_socket_path(state_dir);
         if !socket_path.exists() {
             return Err(IpcError::NotRunning);
@@ -325,14 +380,13 @@ mod platform_ipc {
             Err(e) => return Err(IpcError::Io(e)),
         };
 
-        stream.set_read_timeout(Some(IPC_TIMEOUT))?;
-        stream.set_write_timeout(Some(IPC_TIMEOUT))?;
-
-        let mut json = serde_json::to_string(req)?;
+        let mut json = serde_json::to_string(&request)?;
         json.push('\n');
+        stream.set_write_timeout(Some(remaining_time(deadline)?))?;
         stream.write_all(json.as_bytes())?;
         stream.flush()?;
 
+        stream.set_read_timeout(Some(remaining_time(deadline)?))?;
         let line = match read_bounded_line(stream) {
             Ok(Some(l)) => l,
             Ok(None) => return Err(IpcError::NotRunning),
@@ -348,6 +402,15 @@ mod platform_ipc {
         };
         Ok(serde_json::from_str(&line)?)
     }
+
+    fn remaining_time(deadline: Instant) -> Result<Duration, IpcError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(IpcError::Timeout)
+        } else {
+            Ok(remaining)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -357,7 +420,7 @@ mod platform_ipc {
     use tokio::runtime::{Builder, Runtime};
     use tokio::sync::oneshot;
     use tokio::task::{JoinSet, spawn_blocking};
-    use tokio::time::{self, Instant};
+    use tokio::time;
     use tracing::debug;
     use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
@@ -404,13 +467,17 @@ mod platform_ipc {
         on_open_settings: Option<OpenSettingsCallback>,
         timeout: Duration,
     ) {
-        let deadline = Instant::now() + timeout;
+        let deadline = time::Instant::now() + timeout;
         let result = time::timeout_at(deadline, async {
             let response = match read_bounded_line(&mut stream).await {
-                Ok(Some(line)) => match serde_json::from_str::<IpcRequest>(&line) {
+                Ok(Some(line)) => match serde_json::from_str(&line) {
                     Ok(request) => spawn_blocking(move || {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        dispatch_ipc_request(request, &cmd_tx, on_open_settings.as_ref(), remaining)
+                        dispatch_ipc_request(
+                            request,
+                            &cmd_tx,
+                            on_open_settings.as_ref(),
+                            deadline.into_std(),
+                        )
                     })
                     .await
                     .map_err(io::Error::other)?,
@@ -519,7 +586,7 @@ mod platform_ipc {
         }
     }
 
-    async fn exchange_request(path: &str, request: &IpcRequest) -> Result<IpcResponse, IpcError> {
+    async fn exchange_request(path: &str, request: &WireRequest) -> Result<IpcResponse, IpcError> {
         let mut stream = loop {
             match ClientOptions::new().open(path) {
                 Ok(stream) => break stream,
@@ -552,7 +619,8 @@ mod platform_ipc {
         request: &IpcRequest,
         timeout: Duration,
     ) -> Result<IpcResponse, IpcError> {
-        time::timeout(timeout, exchange_request(path, request))
+        let request = WireRequest::new(request, timeout);
+        time::timeout(timeout, exchange_request(path, &request))
             .await
             .map_err(|_| IpcError::Timeout)?
     }
@@ -579,7 +647,10 @@ mod platform_ipc {
                 let request = read_bounded_line(&mut listener).await.unwrap().unwrap();
                 assert!(matches!(
                     serde_json::from_str(&request),
-                    Ok(IpcRequest::Status)
+                    Ok(WireRequest::Timed {
+                        request: IpcRequest::Status,
+                        ..
+                    })
                 ));
                 // Leave the connection open until the test client reaches its deadline.
                 let _ = listener.read(&mut [0]).await;
@@ -638,5 +709,105 @@ impl IpcServer {
 
 /// Send a single request to the currently running MX DPI Manager engine.
 pub fn send_ipc_request(state_dir: &Path, req: &IpcRequest) -> Result<IpcResponse, IpcError> {
-    platform_ipc::send_request(state_dir, req)
+    let response = platform_ipc::send_request(state_dir, req)?;
+    // Older engines reject the timed envelope before dispatch because they
+    // interpret its first field as the request's enum variant.
+    if matches!(
+        &response,
+        IpcResponse::Error(message)
+            if message.starts_with("invalid IPC request: unknown variant `request`, expected ")
+    ) {
+        return Err(IpcError::IncompatibleEngine);
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_that_expired_before_dispatch_is_not_sent_to_the_worker() {
+        let request = WireRequest::new(
+            &IpcRequest::SetDpi {
+                dpi: 1800,
+                persist: true,
+            },
+            Duration::ZERO,
+        );
+        let (commands, worker) = mpsc::channel();
+        assert!(matches!(
+            dispatch_ipc_request(request, &commands, None, Instant::now() + IPC_TIMEOUT),
+            IpcResponse::Error(message) if message.contains("timed out")
+        ));
+        assert!(matches!(worker.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn wire_deadline_is_bounded_by_the_server_and_legacy_requests_still_parse() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let request = WireRequest::new(&IpcRequest::Status, Duration::from_secs(60));
+        let encoded = serde_json::to_string(&request).unwrap();
+        let legacy_error = serde_json::from_str::<IpcRequest>(&encoded).unwrap_err();
+        assert!(
+            legacy_error
+                .to_string()
+                .starts_with("unknown variant `request`, expected ")
+        );
+        let request: WireRequest = serde_json::from_str(&encoded).unwrap();
+        let (request, expires_at) = request.into_request(deadline);
+        assert!(matches!(request, IpcRequest::Status));
+        assert_eq!(expires_at, deadline);
+
+        let request: WireRequest = serde_json::from_str("\"Status\"").unwrap();
+        assert!(matches!(request, WireRequest::Legacy(IpcRequest::Status)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_socket_request_cannot_change_dpi_after_the_worker_resumes() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        use crate::config::ConfigStore;
+        use crate::controller::worker::{HidWorker, WorkerOptions};
+        use crate::hidpp::discovery::mock::MockEnumerator;
+        use crate::hidpp::transport::mock::FakeClock;
+
+        let state = tempfile::tempdir_in("/tmp").unwrap();
+        let config_path = state.path().join("config.json");
+        let (commands, worker) = mpsc::channel();
+        let _server = IpcServer::start(state.path(), commands, None).unwrap();
+        let mut stream = UnixStream::connect(unix_socket_path(state.path())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let request = WireRequest::new(
+            &IpcRequest::SetDpi {
+                dpi: 1800,
+                persist: true,
+            },
+            Duration::from_secs(1),
+        );
+        writeln!(stream, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert!(matches!(
+            serde_json::from_str(&line),
+            Ok(IpcResponse::Error(message)) if message == "engine command timed out"
+        ));
+
+        let mut worker = HidWorker::new(
+            MockEnumerator::new(),
+            FakeClock::new(),
+            ConfigStore::open_at(config_path.clone()),
+            worker,
+            None,
+            WorkerOptions::default(),
+        );
+        assert!(worker.step_nonblocking());
+        assert!(!config_path.exists());
+        assert_eq!(worker.snapshot().desired_dpi, crate::config::DEFAULT_DPI);
+    }
 }

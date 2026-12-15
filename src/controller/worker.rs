@@ -14,8 +14,8 @@ use crate::controller::state::{ConnectionState, DeviceSnapshot, DpiSyncState, En
 use crate::hidpp::HidppError;
 use crate::hidpp::device::{DeviceEvent, LogicalDevice};
 use crate::hidpp::discovery::{TransportEnumerator, TransportPool, discover_devices};
-use crate::hidpp::features::dpi::SetDpiOutcome;
-use crate::hidpp::transport::{Clock, HidTransport};
+use crate::hidpp::features::dpi::{DpiReading, SetDpiOutcome};
+use crate::hidpp::transport::{Clock, HidTransport, TransportId};
 
 const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_millis(30);
 const DEFAULT_BATTERY_INTERVAL: Duration = Duration::from_secs(20);
@@ -53,6 +53,37 @@ impl Default for WorkerOptions {
     }
 }
 
+struct ButtonClaim {
+    transport: TransportId,
+    device_index: u8,
+    device_name: String,
+    cids: Vec<u16>,
+}
+
+impl ButtonClaim {
+    fn matches(&self, device: &LogicalDevice) -> bool {
+        let transport = &device.transport_id;
+        if self.device_index != device.device_index
+            || self.device_name != device.name
+            || self.transport.vendor_id != transport.vendor_id
+            || self.transport.product_id != transport.product_id
+        {
+            return false;
+        }
+
+        match (
+            self.transport
+                .serial_number
+                .as_deref()
+                .filter(|s| !s.is_empty()),
+            transport.serial_number.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            (Some(previous), Some(current)) => previous == current,
+            _ => self.transport.path == transport.path,
+        }
+    }
+}
+
 /// Shared HID++ engine worker owning all physical transports and the active device.
 pub struct HidWorker<E, T, C>
 where
@@ -69,8 +100,11 @@ where
     cmd_rx: Receiver<CommandRequest>,
     event_tx: Option<Sender<EngineEvent>>,
     options: WorkerOptions,
+    deferred_dpi: bool,
+    pending_button_claims: Vec<ButtonClaim>,
     dpi_persist_error: Option<String>,
     button_divert_error: Option<String>,
+    unanswered_command_error: Option<String>,
     last_reconcile: Instant,
     last_battery_poll: Instant,
     next_reconnect_at: Option<Instant>,
@@ -127,8 +161,11 @@ where
             cmd_rx,
             event_tx,
             options,
+            deferred_dpi: false,
+            pending_button_claims: Vec::new(),
             dpi_persist_error,
             button_divert_error: None,
+            unanswered_command_error: None,
             last_reconcile: now,
             last_battery_poll: now,
             next_reconnect_at: None,
@@ -164,8 +201,9 @@ where
     }
 
     fn persistent_warning(&self) -> Option<String> {
-        self.dpi_persist_error
+        self.unanswered_command_error
             .clone()
+            .or_else(|| self.dpi_persist_error.clone())
             .or_else(|| self.button_divert_error.clone())
             .or_else(|| self.config_store.load_warning().map(str::to_string))
     }
@@ -244,20 +282,30 @@ where
                 CommandRequest {
                     command: Command::SetDpi { dpi, persist },
                     reply: None,
+                    deadline: None,
                 } => {
                     // Coalesce consecutive tray selections that have the same persistence policy.
                     if let Some((previous, policy)) = pending_set_dpi
                         && policy != persist
                     {
-                        let _ = self.apply_manual_dpi(previous, policy);
+                        self.execute_command(CommandRequest::new(
+                            Command::SetDpi {
+                                dpi: previous,
+                                persist: policy,
+                            },
+                            None,
+                        ));
                     }
                     pending_set_dpi = Some((dpi, persist));
                 }
-                CommandRequest { command, reply } => {
+                request => {
                     if let Some((dpi, persist)) = pending_set_dpi.take() {
-                        let _ = self.apply_manual_dpi(dpi, persist);
+                        self.execute_command(CommandRequest::new(
+                            Command::SetDpi { dpi, persist },
+                            None,
+                        ));
                     }
-                    if !self.execute_command(command, reply) {
+                    if !self.execute_command(request) {
                         return false;
                     }
                 }
@@ -265,13 +313,27 @@ where
         }
 
         if let Some((dpi, persist)) = pending_set_dpi {
-            let _ = self.apply_manual_dpi(dpi, persist);
+            self.execute_command(CommandRequest::new(Command::SetDpi { dpi, persist }, None));
         }
         true
     }
 
-    fn execute_command(&mut self, cmd: Command, reply: Option<Sender<CommandOutcome>>) -> bool {
-        let outcome = match cmd {
+    fn execute_command(&mut self, request: CommandRequest) -> bool {
+        let CommandRequest {
+            command,
+            reply,
+            deadline,
+        } = request;
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if let Some(tx) = reply {
+                let _ = tx.send(CommandOutcome::Error(
+                    "engine command expired before execution".into(),
+                ));
+            }
+            return true;
+        }
+
+        let outcome = match command {
             Command::SetDpi { dpi, persist } => self.apply_manual_dpi(dpi, persist),
             Command::SaveStartupDpi(dpi) => match self.config_store.set_current_dpi(dpi, true) {
                 Ok(()) => {
@@ -370,6 +432,17 @@ where
 
         if let Some(tx) = reply {
             let _ = tx.send(outcome);
+        } else {
+            let previous_error = self.unanswered_command_error.take();
+            if let CommandOutcome::Error(message) = outcome {
+                warn!("{message}");
+                self.snapshot.last_error = Some(message.clone());
+                self.unanswered_command_error = Some(message);
+                self.emit_snapshot();
+            } else if previous_error.is_some() && self.snapshot.last_error == previous_error {
+                self.snapshot.last_error = self.persistent_warning();
+                self.emit_snapshot();
+            }
         }
         true
     }
@@ -381,121 +454,122 @@ where
             self.emit_snapshot();
         }
 
-        let devices = match discover_devices(&mut self.pool, &self.enumerator) {
-            Ok(d) => d,
-            Err(e) => {
-                self.handle_discovery_failure(e.to_string());
+        let mut devices = match discover_devices(&mut self.pool, &self.enumerator) {
+            Ok(devices) => devices,
+            Err(error) => {
+                self.handle_discovery_failure(error.to_string());
                 return;
             }
         };
-
-        let Some(mut dev) = devices.into_iter().find(|d| d.supports_adjustable_dpi) else {
-            self.pool.clear();
-            self.handle_no_device();
-            return;
-        };
-
         self.snapshot.connection_state = ConnectionState::Connecting;
 
-        let Some(disp) = self.pool.get_mut(&dev.transport_id) else {
-            self.handle_no_device();
+        let mut probe_error = None;
+        let selection = devices.iter_mut().enumerate().find_map(|(index, dev)| {
+            if !dev.supports_adjustable_dpi {
+                return None;
+            }
+            let reading = match self.pool.get_mut(&dev.transport_id) {
+                Some(disp) => dev.get_dpi(disp),
+                None => Err(HidppError::Disconnected(
+                    "missing transport dispatcher".into(),
+                )),
+            };
+            let error = match reading {
+                Ok(Some(reading)) => return Some((index, reading)),
+                Ok(None) => format!("{} reported no DPI feature", dev.name),
+                Err(error) => format!("Could not read DPI from {}. {error}", dev.name),
+            };
+            debug!("{error}");
+            probe_error.get_or_insert(error);
+            None
+        });
+
+        let mut selected = selection.map(|(index, reading)| (devices.swap_remove(index), reading));
+        let inherited_buttons =
+            self.recover_button_claims(selected.as_mut().map(|(device, _)| device), &mut devices);
+
+        let Some((mut dev, reading)) = selected else {
+            if let Some(error) = probe_error {
+                self.handle_discovery_failure(error);
+            } else {
+                self.pool.clear();
+                self.handle_no_device();
+            }
             return;
         };
-
-        let battery = dev.get_battery(disp).ok().flatten();
-        let mut dpi_reading = match dev.get_dpi(disp) {
-            Ok(r) => r,
-            Err(e) => {
-                self.handle_discovery_failure(e.to_string());
-                return;
-            }
+        let Some(disp) = self.pool.get_mut(&dev.transport_id) else {
+            self.handle_discovery_failure("missing transport dispatcher".into());
+            return;
         };
-
-        let desired = self.snapshot.desired_dpi;
-        let mut sync_state = DpiSyncState::Unknown;
-        let mut connect_error: Option<String> = None;
-
-        if let Some(ref reading) = dpi_reading {
-            if reading.current != desired && self.snapshot.config.auto_restore {
-                match dev
-                    .check_dpi_support(desired)
-                    .and_then(|()| dev.set_dpi(disp, desired).map_err(|e| e.to_string()))
-                {
-                    Ok(SetDpiOutcome::Confirmed { dpi }) => {
-                        dpi_reading = Some(crate::hidpp::features::dpi::DpiReading {
-                            current: dpi,
-                            default: reading.default,
-                        });
-                        sync_state = DpiSyncState::Confirmed;
-                    }
-                    Ok(SetDpiOutcome::UnverifiedAck) => {
-                        sync_state = DpiSyncState::UnverifiedAck;
-                    }
-                    Ok(SetDpiOutcome::Mismatch {
-                        requested,
-                        observed,
-                    }) => {
-                        dpi_reading = Some(crate::hidpp::features::dpi::DpiReading {
-                            current: observed,
-                            default: reading.default,
-                        });
-                        sync_state = DpiSyncState::Mismatch {
-                            requested,
-                            observed,
-                        };
-                    }
-                    Err(msg) => {
-                        connect_error = Some(msg.clone());
-                        sync_state = DpiSyncState::Error(msg);
-                    }
-                }
-            } else if reading.current == desired {
-                sync_state = DpiSyncState::Confirmed;
-            } else {
-                sync_state = DpiSyncState::Mismatch {
-                    requested: desired,
-                    observed: reading.current,
-                };
-            }
-        }
-
-        let dev_snapshot = DeviceSnapshot {
+        let battery = dev.get_battery(disp).ok().flatten();
+        self.snapshot.device = Some(DeviceSnapshot {
             name: dev.name.clone(),
             connection: dev.connection_kind.clone(),
             device_index: dev.device_index,
             product_id: dev.transport_id.product_id,
             transport_path: dev.transport_id.path.clone(),
             supports_adjustable_dpi: dev.supports_adjustable_dpi,
-            observed_dpi: dpi_reading.map(|r| r.current),
-            default_dpi: dpi_reading.map(|r| r.default),
+            observed_dpi: Some(reading.current),
+            default_dpi: Some(reading.default),
             supported_dpi: dev.dpi_capabilities.clone(),
             battery,
             diverted_cids: Vec::new(),
-        };
+        });
 
         self.active_device = Some(dev);
         self.reconnect_attempt = 0;
         self.next_reconnect_at = None;
-
         self.snapshot.connection_state = ConnectionState::Connected;
-        self.snapshot.dpi_sync_state = sync_state;
-        self.snapshot.device = Some(dev_snapshot);
-        self.snapshot.last_error = connect_error.or_else(|| self.persistent_warning());
+        self.snapshot.dpi_sync_state = DpiSyncState::Unknown;
+        self.snapshot.last_error = self.persistent_warning();
         self.snapshot.reconnect_attempt = 0;
-        self.sync_top_buttons(false);
+        self.reconcile_dpi_reading(reading);
+        self.sync_top_buttons(inherited_buttons);
         let Some(device) = &self.snapshot.device else {
             return;
         };
         info!(
             device = %device.name,
             dpi = ?device.observed_dpi,
-            desired,
+            desired = self.snapshot.desired_dpi,
             "connected HID++ device"
         );
         let now = self.clock.now();
         self.last_reconcile = now;
         self.last_battery_poll = now;
         self.emit_snapshot();
+    }
+
+    fn recover_button_claims(
+        &mut self,
+        mut selected: Option<&mut LogicalDevice>,
+        other_devices: &mut [LogicalDevice],
+    ) -> bool {
+        let mut inherited = false;
+        self.pending_button_claims.retain_mut(|claim| {
+            if let Some(device) = selected.as_deref_mut()
+                && claim.matches(device)
+            {
+                device.restore_button_claims(&claim.cids);
+                inherited = true;
+                return false;
+            }
+
+            // Release our claims on a rediscovered mouse that will no longer be managed.
+            let Some(device) = other_devices.iter_mut().find(|device| claim.matches(device)) else {
+                return true;
+            };
+            let Some(disp) = self.pool.get_mut(&device.transport_id) else {
+                return true;
+            };
+            device.restore_button_claims(&claim.cids);
+            if let Err(error) = device.reconcile_top_buttons(disp, false) {
+                warn!(device = %device.name, %error, "could not release previously diverted buttons");
+            }
+            claim.cids = device.claimed_buttons();
+            !claim.cids.is_empty()
+        });
+        inherited
     }
 
     fn schedule_backoff(&mut self) {
@@ -531,6 +605,7 @@ where
     }
 
     fn handle_discovery_failure(&mut self, msg: String) {
+        self.pool.clear();
         self.snapshot.connection_state = ConnectionState::Reconnecting;
         self.snapshot.device = None;
         self.snapshot.dpi_sync_state = DpiSyncState::Error(msg.clone());
@@ -545,7 +620,15 @@ where
             if release_diversion && let Some(disp) = self.pool.get_mut(&dev.transport_id) {
                 dev.release_diverted_controls(disp);
             }
-            dev.invalidate_session_caches();
+            let cids = dev.claimed_buttons();
+            if !cids.is_empty() {
+                self.pending_button_claims.push(ButtonClaim {
+                    transport: dev.transport_id,
+                    device_index: dev.device_index,
+                    device_name: dev.name,
+                    cids,
+                });
+            }
         }
         self.pool.clear();
         self.button_divert_error = None;
@@ -668,7 +751,9 @@ where
         } else {
             dev.set_top_buttons_diverted(disp, enabled).map(|_| ())
         };
-        if let Err(error @ HidppError::Disconnected(_)) = &result {
+        if let Err(error) = &result
+            && error.requires_rediscovery()
+        {
             self.handle_transport_lost(error.to_string());
             return false;
         }
@@ -722,7 +807,7 @@ where
                 }
             }
             Ok(None) => {}
-            Err(e @ (HidppError::Disconnected(_) | HidppError::ProtocolV1 { .. })) => {
+            Err(e) if e.requires_rediscovery() => {
                 self.handle_transport_lost(e.to_string());
             }
             Err(e) => {
@@ -745,24 +830,69 @@ where
 
         let reading = match read_res {
             Ok(Some(r)) => r,
-            Ok(None) => return,
-            Err(
-                e @ (HidppError::Disconnected(_)
-                | HidppError::TransportRead(_)
-                | HidppError::TransportWrite(_)
-                | HidppError::Timeout { .. }
-                | HidppError::ProtocolV1 { .. }),
-            ) => {
+            Ok(None) => {
+                self.handle_transport_lost("device no longer reports a DPI feature".into());
+                return;
+            }
+            Err(e) if e.requires_rediscovery() || matches!(e, HidppError::Timeout { .. }) => {
                 self.handle_transport_lost(e.to_string());
                 return;
             }
             Err(e) => {
-                self.snapshot.last_error = Some(e.to_string());
-                self.emit_snapshot();
+                let message = e.to_string();
+                let state = DpiSyncState::Error(message.clone());
+                let had_observed_dpi = self
+                    .snapshot
+                    .device
+                    .as_mut()
+                    .and_then(|device| device.observed_dpi.take())
+                    .is_some();
+                if had_observed_dpi || self.snapshot.dpi_sync_state != state {
+                    self.snapshot.dpi_sync_state = state;
+                    self.snapshot.last_error = Some(message);
+                    self.emit_snapshot();
+                }
                 return;
             }
         };
 
+        self.reconcile_dpi_reading(reading);
+    }
+
+    fn refresh_dpi_capabilities(&mut self) -> Result<bool, HidppError> {
+        let (Some(dev), Some(snapshot)) = (&mut self.active_device, &mut self.snapshot.device)
+        else {
+            return Ok(false);
+        };
+        if dev.dpi_capabilities.is_some() {
+            return Ok(false);
+        }
+        let disp = self
+            .pool
+            .get_mut(&dev.transport_id)
+            .ok_or_else(|| HidppError::Disconnected("missing transport dispatcher".into()))?;
+        match dev.get_supported_dpi(disp) {
+            Ok(Some(caps)) => {
+                snapshot.supported_dpi = Some(caps);
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(error) if error.requires_rediscovery() => Err(error),
+            Err(error) => {
+                debug!(device = %dev.name, %error, "could not read supported DPI");
+                Ok(false)
+            }
+        }
+    }
+
+    fn reconcile_dpi_reading(&mut self, reading: DpiReading) {
+        let capabilities_changed = match self.refresh_dpi_capabilities() {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.handle_transport_lost(error.to_string());
+                return;
+            }
+        };
         let desired = self.snapshot.desired_dpi;
         let mut observed_changed = false;
         if let Some(ref mut d) = self.snapshot.device {
@@ -773,8 +903,9 @@ where
         }
 
         let (sync_state, warning) = if reading.current == desired {
+            self.deferred_dpi = false;
             (DpiSyncState::Confirmed, self.persistent_warning())
-        } else if !self.snapshot.config.auto_restore {
+        } else if !self.snapshot.config.auto_restore && !self.deferred_dpi {
             (
                 DpiSyncState::Mismatch {
                     requested: desired,
@@ -782,20 +913,30 @@ where
                 },
                 self.persistent_warning(),
             )
-        } else if let Some(dev) = self.active_device.as_ref()
-            && let Err(error) = dev.check_dpi_support(desired)
-        {
-            (DpiSyncState::Error(error.clone()), Some(error))
         } else {
-            info!(
-                observed = reading.current,
-                desired, "DPI reset/drift detected; restoring desired DPI without cycling presets"
-            );
-            let _ = self.write_dpi_to_hardware(desired, false, false);
-            return;
+            let Some(dev) = &self.active_device else {
+                return;
+            };
+            let result = if dev.dpi_capabilities.is_none() {
+                Err(format!(
+                    "Waiting for {} to report supported DPI before applying {desired} DPI",
+                    dev.name
+                ))
+            } else {
+                dev.check_dpi_support(desired)
+            };
+            match result {
+                Ok(()) => {
+                    info!(observed = reading.current, desired, "applying desired DPI");
+                    let _ = self.write_dpi_to_hardware(desired, false, false);
+                    return;
+                }
+                Err(error) => (DpiSyncState::Error(error.clone()), Some(error)),
+            }
         };
 
-        if observed_changed
+        if capabilities_changed
+            || observed_changed
             || self.snapshot.dpi_sync_state != sync_state
             || self.snapshot.last_error != warning
         {
@@ -810,6 +951,15 @@ where
             return CommandOutcome::Error(e.to_string());
         }
 
+        match self.refresh_dpi_capabilities() {
+            Ok(true) => self.emit_snapshot(),
+            Ok(false) => {}
+            Err(error) => {
+                let message = error.to_string();
+                self.handle_transport_lost(message.clone());
+                return CommandOutcome::Error(message);
+            }
+        }
         if let Some(dev) = self.active_device.as_ref()
             && let Err(error) = dev.check_dpi_support(dpi)
         {
@@ -872,8 +1022,9 @@ where
             self.snapshot.config = self.effective_config();
             self.snapshot.desired_dpi = target_dpi;
             self.snapshot.dpi_sync_state = DpiSyncState::Unknown;
+            self.deferred_dpi = true;
             self.emit_snapshot();
-            return CommandOutcome::Error("no device connected".into());
+            return CommandOutcome::DpiDeferred(self.snapshot.clone());
         };
 
         let Some(disp) = self.pool.get_mut(&dev.transport_id) else {
@@ -894,6 +1045,7 @@ where
                     self.snapshot.dpi_sync_state = DpiSyncState::UnverifiedAck;
                     target_dpi
                 };
+                self.deferred_dpi = false;
                 self.snapshot.desired_dpi = dpi;
                 if persist_on_success {
                     self.dpi_persist_error = self
@@ -941,12 +1093,7 @@ where
                     snapshot: self.snapshot.clone(),
                 }
             }
-            Err(
-                e @ (HidppError::Disconnected(_)
-                | HidppError::TransportRead(_)
-                | HidppError::TransportWrite(_)
-                | HidppError::ProtocolV1 { .. }),
-            ) => {
+            Err(e) if e.requires_rediscovery() => {
                 let msg = e.to_string();
                 self.handle_transport_lost(msg.clone());
                 CommandOutcome::Error(msg)
